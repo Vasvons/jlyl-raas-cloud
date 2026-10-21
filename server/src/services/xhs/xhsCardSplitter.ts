@@ -29,8 +29,23 @@ export interface CardSplitPage { title: string; text: string; blocks: CardSplitB
 
 const BLOCK_TYPES: CardBlockType[] = ['heading', 'section', 'subheading', 'paragraph', 'bullet', 'quote'];
 const BLOCK_MAX: Record<CardBlockType, number> = {
-  heading: 14, section: 16, subheading: 16, paragraph: 80, bullet: 50, quote: 60,
+  // v2.17.3：标题上限从 14 放宽到 30，保证「标题完整显示」而不是被削成半句
+  heading: 30, section: 16, subheading: 16, paragraph: 80, bullet: 50, quote: 60,
 };
+
+/** 截断时尽量落在标点后，避免出现「半个词 / 半句话」 */
+const CLIP_BREAKS = '，。！？；：、,.!?;:）】」』';
+function clipText(raw: string, max: number): string {
+  const t = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (t.length <= max) return t;
+  const head = t.slice(0, max);
+  let cut = -1;
+  for (const ch of CLIP_BREAKS) {
+    const i = head.lastIndexOf(ch);
+    if (i > cut) cut = i;
+  }
+  return cut >= Math.floor(max * 0.5) ? head.slice(0, cut + 1) : head;
+}
 
 export async function splitNoteIntoCardPages(
   articleId: number,
@@ -107,8 +122,8 @@ function normalizePages(raw: any, requested: number | null): CardSplitPage[] {
     let blocks = normalizeBlocks(p?.blocks);
     // 兼容旧格式：无 blocks 时用 {title, text} 还原成 heading + paragraph
     if (blocks.length === 0) {
-      const title = String(p?.title || '').trim().slice(0, BLOCK_MAX.heading);
-      const text = String(p?.text || '').trim().slice(0, BLOCK_MAX.paragraph);
+      const title = clipText(String(p?.title || ''), BLOCK_MAX.heading);
+      const text = clipText(String(p?.text || ''), BLOCK_MAX.paragraph);
       if (title) blocks.push({ type: 'heading', text: title });
       if (text) blocks.push({ type: 'paragraph', text });
     }
@@ -129,7 +144,7 @@ function normalizeBlocks(raw: any): CardSplitBlock[] {
   for (const b of raw) {
     const type = String(b?.type || '').trim().toLowerCase() as CardBlockType;
     if (!BLOCK_TYPES.includes(type)) continue;
-    const text = String(b?.text ?? '').trim().replace(/\s+/g, ' ').slice(0, BLOCK_MAX[type]);
+    const text = clipText(String(b?.text ?? ''), BLOCK_MAX[type]);
     if (!text) continue;
     out.push({ type, text });
   }
@@ -152,7 +167,7 @@ function withDerived(blocks: CardSplitBlock[]): CardSplitPage {
  */
 function fallbackPages(detail: any, requested: number | null): CardSplitPage[] {
   const max = requested || 6;
-  const head = String(detail.cover_title || detail.title || '本篇要点').trim().slice(0, BLOCK_MAX.heading);
+  const head = clipText(String(detail.cover_title || detail.title || '本篇要点'), BLOCK_MAX.heading);
 
   const paras = stripHtml(String(detail.content_html || ''))
     .split(/\n+/).map((s: string) => s.trim()).filter(Boolean);
@@ -161,7 +176,7 @@ function fallbackPages(detail: any, requested: number | null): CardSplitPage[] {
     // 第 1 页：封面标题 + 首段正文
     const pages: CardSplitPage[] = [withDerived([
       { type: 'heading', text: head },
-      { type: 'paragraph', text: paras[0].slice(0, BLOCK_MAX.paragraph) },
+      { type: 'paragraph', text: clipText(paras[0], BLOCK_MAX.paragraph) },
     ])];
     // 后续段：按本地规则识别块类型（列表项 / 分区标题 / 普通段落）
     for (const p of paras.slice(1, max)) {
@@ -175,8 +190,8 @@ function fallbackPages(detail: any, requested: number | null): CardSplitPage[] {
   const script = Array.isArray(detail.image_script) ? detail.image_script : [];
   if (script.length > 0) {
     return script.slice(0, max).map((s: any, i: number) => withDerived([
-      { type: 'heading', text: String(s?.role || `第 ${i + 1} 页`).trim().slice(0, BLOCK_MAX.heading) },
-      { type: 'paragraph', text: String(s?.scene || '').trim().slice(0, BLOCK_MAX.paragraph) },
+      { type: 'heading', text: clipText(String(s?.role || `第 ${i + 1} 页`), BLOCK_MAX.heading) },
+      { type: 'paragraph', text: clipText(String(s?.scene || ''), BLOCK_MAX.paragraph) },
     ]));
   }
 
@@ -191,13 +206,13 @@ const EMOJI_LEAD_RE = /^\p{Extended_Pictographic}/u;
 function localBlockOf(raw: string): CardSplitBlock {
   const text = String(raw || '').trim();
   if (BULLET_RE.test(text)) {
-    const body = text.replace(BULLET_RE, '').slice(0, BLOCK_MAX.bullet);
-    return { type: 'bullet', text: body || text.slice(0, BLOCK_MAX.bullet) };
+    const body = clipText(text.replace(BULLET_RE, ''), BLOCK_MAX.bullet);
+    return { type: 'bullet', text: body || clipText(text, BLOCK_MAX.bullet) };
   }
   if (SUBHEADING_RE.test(text) || (EMOJI_LEAD_RE.test(text) && text.length <= 20)) {
-    return { type: 'section', text: text.slice(0, BLOCK_MAX.section) };
+    return { type: 'section', text: clipText(text, BLOCK_MAX.section) };
   }
-  return { type: 'paragraph', text: text.slice(0, BLOCK_MAX.paragraph) };
+  return { type: 'paragraph', text: clipText(text, BLOCK_MAX.paragraph) };
 }
 
 /** 去标签 → 纯文本（段落之间填空行） */

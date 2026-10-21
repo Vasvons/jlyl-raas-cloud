@@ -316,15 +316,15 @@ export function buildCardSplitMessages(params: {
 每一页由若干**内容块**组成，按顺序自上而下排版；块类型决定它的字号、颜色、间距与缩进。
 
 【可用块类型（type）与字数约束】
-- heading：页大标题，≤14 字，每页最多 1 个，放在最前面
+- heading：页大标题，≤30 字，每页最多 1 个，放在最前面；**优先用【笔记标题】原文**，语义必须完整，不要以半个词 / 半句话结尾
 - section：分区标题，≤16 字，可带 1 个 emoji（如「🌿 三个细节」），不带序号前缀
 - subheading：小标题，≤16 字，用于引出下面一小段
-- paragraph：正文段落，≤80 字，可分多句，写完整的一小段
+- paragraph：正文段落，≤80 字，可分多句，写完整的一小段，不要半句收尾
 - bullet：列表项，≤50 字（**不要**写「1、」「①」「•」等序号前缀，序号由排版自动生成），一条一个要点
 - quote：引用 / 金句 / 结论，≤60 字
 
 【硬性规则】
-1. 第 1 页是封面卡：以 1 个 heading 打头（一句最有钩子的大字，≤14 字，抓眼球，不做标题党承诺），可再跟 1 个 paragraph 或 quote 作副文案。
+1. 第 1 页是封面卡：heading 直接使用【笔记标题】原文（标题超过 30 字时可提炼成一句语义完整的话），可再跟 1 个 paragraph 或 quote 作副文案。
 2. 后续页按逻辑展开：痛点共鸣 / 核心卖点（每页只讲 1 个）/ 具体证据（数据、案例、资质）/ 行动建议。
 3. 每页 1-4 个块；同一页内「要点并列」的内容必须拆成多个 bullet 块（会自动排成有序列表），不要挤在一个 paragraph 里。
 4. 内容必须与【企业/产品信息】【笔记正文】一致，只做提炼与重排，不得编造任何事实、数据、资质。
@@ -333,7 +333,7 @@ export function buildCardSplitMessages(params: {
 ${params.complianceBlock || ''}
 
 【输出格式（严格 JSON，不要解释文字，不要 markdown 代码块标记）】
-{ "pages": [ { "blocks": [ { "type": "heading", "text": "封面大字或本页标题（≤14字）" }, { "type": "paragraph", "text": "本页补充说明（≤80字）" } ] } ] }`;
+{ "pages": [ { "blocks": [ { "type": "heading", "text": "封面大字或本页标题（≤30字，语义完整）" }, { "type": "paragraph", "text": "本页补充说明（≤80字）" } ] } ] }`;
 
   const parts = [
     `【笔记标题】${params.noteTitle}`,
