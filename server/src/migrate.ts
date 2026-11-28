@@ -3943,8 +3943,75 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS ai_profile JSONB`);
     await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS video_title VARCHAR(256)`);
     await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS source_keyword VARCHAR(128)`);
+    // v1.2 账号归属与自动私信
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS account_id INTEGER REFERENCES platform_auth(id)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_account ON growth_comment(account_id, created_at)`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS auto_dm BOOLEAN DEFAULT true`);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（growth_comment_task / growth_comment / growth_dm_task）');
+    // v1.3 值守：回信线索 / 聊天记录 / 账号值守状态
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_lead (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        account_id INTEGER REFERENCES platform_auth(id) ON DELETE SET NULL,
+        comment_id BIGINT,
+        dm_task_id INTEGER,
+        platform VARCHAR(16) DEFAULT 'dy',
+        platform_user_key VARCHAR(160) NOT NULL,
+        user_name VARCHAR(128),
+        user_avatar TEXT,
+        profile_url TEXT,
+        intent_level VARCHAR(2),
+        intent_score INTEGER,
+        matched_keywords JSONB,
+        demand_summary TEXT,
+        stage VARCHAR(16) DEFAULT 'new',
+        auto_reply BOOLEAN DEFAULT true,
+        last_message TEXT,
+        last_message_at TIMESTAMP,
+        unread_count INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, account_id, platform, platform_user_key)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_lead_user ON growth_lead(user_id, last_message_at DESC)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_lead_account ON growth_lead(account_id, last_message_at DESC)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_message (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        lead_id BIGINT REFERENCES growth_lead(id) ON DELETE CASCADE,
+        account_id INTEGER,
+        direction VARCHAR(8) NOT NULL,
+        content TEXT NOT NULL,
+        msg_key VARCHAR(160),
+        sent_at TIMESTAMP DEFAULT NOW(),
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_message_lead ON growth_message(lead_id, sent_at)`);
+    await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_growth_message_key ON growth_message(lead_id, direction, msg_key) WHERE msg_key IS NOT NULL`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_watch_state (
+        account_id INTEGER PRIMARY KEY REFERENCES platform_auth(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL,
+        enabled BOOLEAN DEFAULT true,
+        interval_minutes INTEGER DEFAULT 10,
+        last_check_at TIMESTAMP,
+        status VARCHAR(16) DEFAULT 'idle',
+        error_msg TEXT,
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+
+    // 私信任务扩展：来源（manual 手动 / auto 采集自动 / reply 线索回复）与线索关联
+    await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS source VARCHAR(16) DEFAULT 'manual'`);
+    await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS lead_id BIGINT`);
+
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

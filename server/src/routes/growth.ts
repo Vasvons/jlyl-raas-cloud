@@ -24,6 +24,15 @@ import {
   dequeueDmTask,
   completeDmTask,
   getDmStats,
+  listGrowthLeads,
+  getLeadMessages,
+  updateGrowthLead,
+  createLeadReplyTask,
+  listWatchStates,
+  updateWatchState,
+  dequeueWatchAccount,
+  reportWatchInbound,
+  completeWatch,
 } from '../services/growthRepository';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -254,7 +263,7 @@ router.post('/comment-tasks', async (req, res) => {
     const {
       name, target_type, target_url, keyword, keywords, benchmarks,
       scope_industry, scope_region, needs, search_mode, video_limit,
-      comments_per_video, ai_profile, account_id, max_comments,
+      comments_per_video, ai_profile, account_id, max_comments, auto_dm,
     } = req.body || {};
     if (!name || !String(name).trim()) return fail(res, '请填写任务名称');
     const type = target_type || 'search';
@@ -280,6 +289,7 @@ router.post('/comment-tasks', async (req, res) => {
       ai_profile,
       account_id: account_id ? Number(account_id) : undefined,
       max_comments: max_comments ? Number(max_comments) : undefined,
+      auto_dm: auto_dm !== false,
     });
     res.json({ code: 200, data: task });
   } catch (err: any) {
@@ -313,6 +323,7 @@ router.get('/comments', async (req, res) => {
   try {
     const list = await listComments(getUserId(req), {
       taskId: req.query.taskId ? Number(req.query.taskId) : undefined,
+      accountId: req.query.accountId ? Number(req.query.accountId) : undefined,
       level: req.query.level ? String(req.query.level) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
@@ -418,6 +429,222 @@ router.post('/worker/dm-task/:id/result', async (req, res) => {
     const task = await completeDmTask(getUserId(req), Number(req.params.id), { status, error_msg });
     if (!task) return fail(res, '任务不存在', 404);
     res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 值守：线索 / 聊天记录 ---------------- */
+
+router.get('/leads', async (req, res) => {
+  try {
+    const list = await listGrowthLeads(getUserId(req), {
+      accountId: req.query.accountId ? Number(req.query.accountId) : undefined,
+      stage: req.query.stage ? String(req.query.stage) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/leads/:id/messages', async (req, res) => {
+  try {
+    const result = await getLeadMessages(getUserId(req), Number(req.params.id));
+    if (!result) return fail(res, '线索不存在', 404);
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/leads/:id', async (req, res) => {
+  try {
+    const { auto_reply, stage } = req.body || {};
+    const lead = await updateGrowthLead(getUserId(req), Number(req.params.id), {
+      auto_reply: auto_reply === undefined ? undefined : Boolean(auto_reply),
+      stage: stage ? String(stage) : undefined,
+    });
+    if (!lead) return fail(res, '线索不存在或没有可更新字段', 404);
+    res.json({ code: 200, data: lead });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/leads/:id/reply', async (req, res) => {
+  try {
+    const { content } = req.body || {};
+    const result = await createLeadReplyTask(getUserId(req), Number(req.params.id), String(content || ''));
+    if ('error' in result) return fail(res, String(result.error || '回复失败'));
+    res.json({ code: 200, data: result.task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 值守：账号轮询设置 ---------------- */
+
+router.get('/watch-states', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listWatchStates(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/watch-states/:accountId', async (req, res) => {
+  try {
+    const { enabled, interval_minutes } = req.body || {};
+    const state = await updateWatchState(getUserId(req), Number(req.params.accountId), {
+      enabled: enabled === undefined ? undefined : Boolean(enabled),
+      interval_minutes: interval_minutes === undefined ? undefined : Number(interval_minutes),
+    });
+    if (!state) return fail(res, '值守配置不存在', 404);
+    res.json({ code: 200, data: state });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 值守：AI 简单问题自动回复 ---------------- */
+
+interface LeadReplyDecision {
+  mode: 'reply' | 'handoff';
+  reply: string;
+  reason: string;
+}
+
+async function decideLeadReply(
+  userId: number,
+  lead: any,
+  recentMessages: Array<{ direction: string; content: string }>,
+): Promise<LeadReplyDecision> {
+  const [knowledge, config] = await Promise.all([
+    getEnterpriseKnowledges(userId),
+    getDefaultModelConfig(userId),
+  ]);
+  if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
+    return { mode: 'handoff', reply: '', reason: '未配置可用 AI 模型' };
+  }
+  let apiKey = '';
+  try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }
+  if (!apiKey) return { mode: 'handoff', reply: '', reason: 'AI KEY 无效' };
+
+  const digest = buildKnowledgeDigest(knowledge) || '（企业智库为空）';
+  const system = [
+    '你是企业抖音私信客服，负责评论区截流后的私信跟进。',
+    '任务：判断对方最新消息是否属于「简单问题」并给出回复；复杂问题必须转人工。',
+    '简单问题：产品有无、规格型号、库存、发货、地址、营业时间、价格区间、案例资料、怎么购买等可直接回答的问题。',
+    '复杂问题（转人工）：砍价议价、投诉售后、定制方案、合同发票、要求加微信/留电话、要求上门、情绪激烈、与业务无关。',
+    '自动回复要求：口语化、简短（不超过 80 字）、不承诺具体价格、不出现微信/手机号/二维码/转账等敏感词，最多反问一个问题。',
+    '只输出 JSON，不要解释：{"mode":"reply|handoff","reply":"","reason":""}',
+  ].join('\n');
+  const dialog = recentMessages
+    .slice(-10)
+    .map((m) => `${m.direction === 'out' ? '我方' : '对方'}：${m.content}`)
+    .join('\n');
+  const user = [
+    `企业智库：\n${digest}`,
+    `对方昵称：${lead.user_name || '抖音用户'}`,
+    lead.comment_content ? `对方原评论：${lead.comment_content}` : '',
+    lead.demand_summary ? `意向摘要：${lead.demand_summary}` : '',
+    `最近对话：\n${dialog}`,
+    '请输出 JSON。',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  try {
+    const result = await chatCompletion({
+      baseUrl: config.base_url,
+      apiKey,
+      model: config.model_name,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      temperature: 0.4,
+      maxTokens: 500,
+      timeout: 25000,
+    });
+    const parsed = extractJson(result.content || '');
+    if (!parsed) return { mode: 'handoff', reply: '', reason: 'AI 输出无法解析' };
+    const mode: 'reply' | 'handoff' = parsed.mode === 'reply' ? 'reply' : 'handoff';
+    let reply = String(parsed.reply || '').trim();
+    if (mode === 'reply') {
+      if (!reply) return { mode: 'handoff', reply: '', reason: 'AI 回复为空' };
+      if (/微信|手机号|二维码|转账|支付宝|银行卡/.test(reply)) {
+        return { mode: 'handoff', reply: '', reason: 'AI 回复含敏感联系方式，已转人工' };
+      }
+      reply = reply.slice(0, 120);
+    }
+    return { mode, reply, reason: String(parsed.reason || '') };
+  } catch (err: any) {
+    return { mode: 'handoff', reply: '', reason: `AI 调用失败：${err.message}` };
+  }
+}
+
+/* ---------------- 值守：Worker 接口 ---------------- */
+
+router.get('/worker/watch-account', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await dequeueWatchAccount(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/worker/watch/:accountId/inbound', async (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const accountId = Number(req.params.accountId);
+    const { conversations } = req.body || {};
+    const result = await reportWatchInbound(userId, accountId, conversations || []);
+    if ('error' in result) return fail(res, String(result.error || '上报失败'), 404);
+
+    // 简单问题 AI 自动回：生成 approved 私信任务，由 Worker 复用发送链路发出
+    const candidates = (result.leads || [])
+      .filter((i) => i.newInbound > 0 && i.needsReply && i.lead?.auto_reply && i.lead.stage !== 'human')
+      .slice(0, 3);
+    // 并行判定，避免 3 次串行 AI 调用超过网关超时
+    const judged = await Promise.all(
+      candidates.map((i) => decideLeadReply(userId, i.lead, i.recentMessages || [])),
+    );
+    let autoReplied = 0;
+    const decisions: Array<{ leadId: number; mode: string; reason: string }> = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const lead = candidates[i].lead;
+      const decision = judged[i];
+      decisions.push({ leadId: lead.id, mode: decision.mode, reason: decision.reason });
+      if (decision.mode === 'reply') {
+        const created = await createLeadReplyTask(userId, lead.id, decision.reply);
+        if ('task' in created) autoReplied += 1;
+      } else {
+        await updateGrowthLead(userId, lead.id, { stage: 'human' });
+      }
+    }
+    res.json({
+      code: 200,
+      data: {
+        leads: (result.leads || []).map((i) => ({ leadId: i.lead.id, userName: i.lead.user_name, newInbound: i.newInbound })),
+        decisions,
+        autoReplied,
+      },
+    });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/worker/watch/:accountId/result', async (req, res) => {
+  try {
+    const { status, error_msg } = req.body || {};
+    if (!['done', 'failed'].includes(status)) return fail(res, 'status 必须为 done/failed');
+    const state = await completeWatch(getUserId(req), Number(req.params.accountId), { status, error_msg });
+    if (!state) return fail(res, '值守配置不存在', 404);
+    res.json({ code: 200, data: state });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

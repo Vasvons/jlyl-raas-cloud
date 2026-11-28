@@ -35,6 +35,11 @@ export interface GrowthCommentScore {
 
 /* ---------------- 规则评分（v1，后续可替换为 LLM） ---------------- */
 
+/** 单账号每日私信上限（含自动私信与线索回复） */
+const DM_DAILY_CAP = 20;
+
+const RISK_PATTERN = /频繁|验证码|安全验证|操作过于频繁|访问异常|请求异常|限制|风控/;
+
 const INTENT_RULES: Array<{ tag: string; words: string[]; weight: number }> = [
   { tag: '价格', words: ['多少钱', '价格', '报价', '费用', '怎么卖', '贵不贵'], weight: 30 },
   { tag: '购买', words: ['怎么买', '求链接', '购买', '下单', '在哪买', '哪里买'], weight: 30 },
@@ -78,13 +83,16 @@ function makeCommentKey(input: GrowthCommentInput): string {
 
 export async function listGrowthAccounts(userId: number) {
   const result = await query(
-    `SELECT id, platform, account_name, avatar_url, status, health_status,
-            daily_limit, last_query_count, last_used_at, created_at
-     FROM platform_auth
-     WHERE platform = 'dy'
-       AND platform_type = 'growth'
-       AND user_id = $1::text
-     ORDER BY created_at DESC`,
+    `SELECT pa.id, pa.platform, pa.account_name, pa.avatar_url, pa.status, pa.health_status,
+            pa.daily_limit, pa.last_query_count, pa.last_used_at, pa.created_at,
+            w.enabled AS watch_enabled, w.interval_minutes AS watch_interval,
+            w.last_check_at AS watch_last_check_at, w.status AS watch_status
+     FROM platform_auth pa
+     LEFT JOIN growth_watch_state w ON w.account_id = pa.id
+     WHERE pa.platform = 'dy'
+       AND pa.platform_type = 'growth'
+       AND pa.user_id = $1::text
+     ORDER BY pa.created_at DESC`,
     [String(userId)],
   );
   return result.rows;
@@ -115,7 +123,16 @@ export async function createGrowthAccount(
       input.expires_at || null,
     ],
   );
-  return result.rows[0];
+  const account = result.rows[0];
+  if (account) {
+    await query(
+      `INSERT INTO growth_watch_state (account_id, user_id, enabled, interval_minutes)
+       VALUES ($1, $2, true, 10)
+       ON CONFLICT (account_id) DO NOTHING`,
+      [account.id, userId],
+    );
+  }
+  return account;
 }
 
 export async function updateGrowthAccount(
@@ -167,6 +184,10 @@ export async function deleteGrowthAccount(userId: number, accountId: number) {
       `UPDATE growth_dm_task SET account_id = NULL WHERE account_id = $1 AND user_id = $2`,
       [accountId, userId],
     );
+    await client.query(
+      `UPDATE growth_comment SET account_id = NULL WHERE account_id = $1 AND user_id = $2`,
+      [accountId, userId],
+    );
     const result = await client.query(
       `DELETE FROM platform_auth
        WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'
@@ -203,6 +224,7 @@ export async function createCommentTask(
     ai_profile?: any;
     account_id?: number;
     max_comments?: number;
+    auto_dm?: boolean;
   },
 ) {
   // 未指定账号时自动取第一个 Growth 抖音账号，避免任务下发后无登录态可用
@@ -215,8 +237,8 @@ export async function createCommentTask(
     `INSERT INTO growth_comment_task
        (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
         scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
-        ai_profile, account_id, max_comments, status)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'draft')
+        ai_profile, account_id, max_comments, auto_dm, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'draft')
      RETURNING *`,
     [
       userId,
@@ -235,6 +257,7 @@ export async function createCommentTask(
       input.ai_profile ? JSON.stringify(input.ai_profile) : null,
       accountId || null,
       Math.max(1, Math.min(2000, Number(input.max_comments) || 300)),
+      input.auto_dm !== false,
     ],
   );
   return result.rows[0];
@@ -242,10 +265,11 @@ export async function createCommentTask(
 
 export async function listCommentTasks(userId: number) {
   const result = await query(
-    `SELECT t.*,
+    `SELECT t.*, pa.account_name,
             (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id) AS comment_count,
             (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id AND c.intent_level = 'A') AS a_count
      FROM growth_comment_task t
+     LEFT JOIN platform_auth pa ON pa.id = t.account_id
      WHERE t.user_id = $1
      ORDER BY t.created_at DESC
      LIMIT 100`,
@@ -327,6 +351,63 @@ export async function dequeueCommentTask(userId: number) {
   }
 }
 
+/**
+ * 采集即私信：命中 A/B 级且任务开启 auto_dm 时，直接生成 approved 私信任务。
+ * 去重维度：同一评论、同一用户主页（避免同一人在多条视频下被重复打扰）。
+ */
+async function maybeAutoQueueDm(
+  client: any,
+  userId: number,
+  task: any,
+  comment: any,
+  scored: GrowthCommentScore,
+): Promise<void> {
+  if (task.auto_dm === false) return;
+  if (!task.account_id) return;
+  if (comment.intent_level !== 'A' && comment.intent_level !== 'B') return;
+  if (!comment.author_profile_url) return;
+  if (comment.status && comment.status !== 'new') return;
+
+  const existedSameComment = await client.query(
+    `SELECT 1 FROM growth_dm_task
+     WHERE user_id = $1 AND comment_id = $2
+       AND status IN ('pending_approval','approved','sending','sent')
+     LIMIT 1`,
+    [userId, comment.id],
+  );
+  if (existedSameComment.rows[0]) return;
+
+  const existedSameUser = await client.query(
+    `SELECT 1 FROM growth_dm_task
+     WHERE user_id = $1 AND lead_profile_url = $2
+       AND status IN ('pending_approval','approved','sending','sent')
+     LIMIT 1`,
+    [userId, comment.author_profile_url],
+  );
+  if (existedSameUser.rows[0]) return;
+
+  // 待发 + 今日已发 合计不超过日上限，避免一次采集堆积上百条
+  const cap = await client.query(
+    `SELECT COUNT(*)::int AS pending FROM growth_dm_task
+     WHERE user_id = $1 AND account_id = $2
+       AND (status IN ('approved', 'sending')
+            OR (status = 'sent' AND sent_at::date = CURRENT_DATE))`,
+    [userId, task.account_id],
+  );
+  if ((cap.rows[0]?.pending || 0) >= DM_DAILY_CAP) return;
+
+  await client.query(
+    `INSERT INTO growth_dm_task
+       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, source)
+     VALUES ($1,$2,$3,$4,'dy',$5,$6,'approved','auto')`,
+    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, scored.opening],
+  );
+  await client.query(
+    `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2`,
+    [comment.id, userId],
+  );
+}
+
 /** Worker 回写采集结果 + 评论入库（含规则评分、去重） */
 export async function completeCommentTask(
   userId: number,
@@ -356,13 +437,14 @@ export async function completeCommentTask(
         const scored = scoreGrowthComment(content);
         const result = await client.query(
           `INSERT INTO growth_comment
-             (user_id, task_id, platform, video_url, video_title, source_keyword, comment_key,
+             (user_id, task_id, account_id, platform, video_url, video_title, source_keyword, comment_key,
               author_name, author_avatar, author_profile_url, content, like_count, reply_count,
               region, comment_time, intent_score, intent_level, matched_keywords, demand_summary)
-           VALUES ($1,$2,'dy',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
            ON CONFLICT (user_id, platform, comment_key)
            DO UPDATE SET
              task_id = EXCLUDED.task_id,
+             account_id = COALESCE(growth_comment.account_id, EXCLUDED.account_id),
              video_url = EXCLUDED.video_url,
              video_title = EXCLUDED.video_title,
              source_keyword = EXCLUDED.source_keyword,
@@ -373,10 +455,11 @@ export async function completeCommentTask(
              intent_level = EXCLUDED.intent_level,
              matched_keywords = EXCLUDED.matched_keywords,
              demand_summary = EXCLUDED.demand_summary
-           RETURNING (xmax = 0) AS inserted`,
+           RETURNING id, (xmax = 0) AS inserted, intent_level, author_name, author_profile_url, status`,
           [
             userId,
             taskId,
+            task.account_id || null,
             item.video_url || task.target_url || null,
             item.video_title || '',
             item.source_keyword || '',
@@ -395,8 +478,13 @@ export async function completeCommentTask(
             scored.summary,
           ],
         );
-        if (result.rows[0]?.inserted) inserted += 1;
+        const row = result.rows[0];
+        if (!row) continue;
+        if (row.inserted) inserted += 1;
         else updated += 1;
+
+        // 采集即私信：A/B 级 + 任务开启自动私信 + 有账号归属时，直接建 approved 私信任务
+        await maybeAutoQueueDm(client, userId, task, row, scored);
       }
     }
 
@@ -420,27 +508,33 @@ export async function completeCommentTask(
 
 export async function listComments(
   userId: number,
-  filters: { taskId?: number; level?: string; status?: string; limit?: number },
+  filters: { taskId?: number; accountId?: number; level?: string; status?: string; limit?: number },
 ) {
   const params: any[] = [userId];
-  const where: string[] = ['user_id = $1'];
+  const where: string[] = ['c.user_id = $1'];
   if (filters.taskId) {
     params.push(filters.taskId);
-    where.push(`task_id = $${params.length}`);
+    where.push(`c.task_id = $${params.length}`);
+  }
+  if (filters.accountId) {
+    params.push(filters.accountId);
+    where.push(`c.account_id = $${params.length}`);
   }
   if (filters.level && ['A', 'B', 'C'].includes(filters.level)) {
     params.push(filters.level);
-    where.push(`intent_level = $${params.length}`);
+    where.push(`c.intent_level = $${params.length}`);
   }
   if (filters.status) {
     params.push(filters.status);
-    where.push(`status = $${params.length}`);
+    where.push(`c.status = $${params.length}`);
   }
   params.push(Math.max(1, Math.min(500, Number(filters.limit) || 200)));
   const result = await query(
-    `SELECT * FROM growth_comment
+    `SELECT c.*, pa.account_name
+     FROM growth_comment c
+     LEFT JOIN platform_auth pa ON pa.id = c.account_id
      WHERE ${where.join(' AND ')}
-     ORDER BY intent_score DESC, created_at DESC
+     ORDER BY c.intent_score DESC, c.created_at DESC
      LIMIT $${params.length}`,
     params,
   );
@@ -455,7 +549,7 @@ export async function createDmTask(
   input: { content?: string; account_id?: number },
 ) {
   const commentResult = await query(
-    `SELECT c.*, t.account_id AS task_account_id
+    `SELECT c.*, COALESCE(c.account_id, t.account_id) AS task_account_id
      FROM growth_comment c
      LEFT JOIN growth_comment_task t ON t.id = c.task_id
      WHERE c.id = $1 AND c.user_id = $2`,
@@ -491,9 +585,10 @@ export async function createDmTask(
 
 export async function listDmTasks(userId: number) {
   const result = await query(
-    `SELECT d.*, c.content AS comment_content, c.intent_level, c.intent_score
+    `SELECT d.*, c.content AS comment_content, c.intent_level, c.intent_score, pa.account_name
      FROM growth_dm_task d
      LEFT JOIN growth_comment c ON c.id = d.comment_id
+     LEFT JOIN platform_auth pa ON pa.id = d.account_id
      WHERE d.user_id = $1
      ORDER BY d.created_at DESC
      LIMIT 200`,
@@ -501,8 +596,6 @@ export async function listDmTasks(userId: number) {
   );
   return result.rows;
 }
-
-const DM_DAILY_CAP = 20;
 
 export async function approveDmTask(userId: number, taskId: number) {
   const taskResult = await query(
@@ -557,9 +650,17 @@ export async function dequeueDmTask(userId: number) {
          UPDATE growth_dm_task
          SET status = 'sending', updated_at = NOW(), error_msg = NULL
          WHERE id = (
-           SELECT id FROM growth_dm_task
-           WHERE status = 'approved' AND user_id = $1
-           ORDER BY created_at ASC
+           SELECT d.id FROM growth_dm_task d
+           JOIN platform_auth a ON a.id = d.account_id
+           WHERE d.status = 'approved' AND d.user_id = $1
+             AND d.account_id IS NOT NULL
+             AND COALESCE(a.health_status, 'normal') = 'normal'
+             AND (
+               SELECT COUNT(*) FROM growth_dm_task s
+               WHERE s.user_id = $1 AND s.account_id = d.account_id
+                 AND s.status = 'sent' AND s.sent_at::date = CURRENT_DATE
+             ) < ${DM_DAILY_CAP}
+           ORDER BY d.created_at ASC
            LIMIT 1
            FOR UPDATE SKIP LOCKED
          )
@@ -604,14 +705,47 @@ export async function completeDmTask(
      RETURNING *`,
     [taskId, userId, payload.status, payload.error_msg || null],
   );
-  if (result.rows[0] && payload.status === 'sent') {
-    const task = result.rows[0];
+  const task = result.rows[0];
+  if (!task) return null;
+
+  if (payload.status === 'sent') {
+    if (task.comment_id) {
+      await query(
+        `UPDATE growth_comment SET status = 'dm_sent' WHERE id = $1 AND user_id = $2`,
+        [task.comment_id, userId],
+      );
+    }
+    if (task.lead_id) {
+      const outKey = `out-${crypto.createHash('sha1').update(String(task.content)).digest('hex').slice(0, 32)}`;
+      await query(
+        `INSERT INTO growth_message (user_id, lead_id, account_id, direction, content, msg_key)
+         VALUES ($1,$2,$3,'out',$4,$5)
+         ON CONFLICT (lead_id, direction, msg_key) WHERE msg_key IS NOT NULL DO NOTHING`,
+        [userId, task.lead_id, task.account_id || null, task.content, outKey],
+      );
+      await query(
+        `UPDATE growth_lead
+         SET last_message = $3, last_message_at = NOW(), unread_count = 0,
+             stage = CASE WHEN stage IN ('new', 'chatting') THEN 'chatting' ELSE stage END,
+             updated_at = NOW()
+         WHERE id = $1 AND user_id = $2`,
+        [task.lead_id, userId, task.content],
+      );
+    }
+  } else if (payload.error_msg && RISK_PATTERN.test(payload.error_msg) && task.account_id) {
+    // 验证码/频繁/安全验证 → 熔断该账号，停止继续私信与值守
     await query(
-      `UPDATE growth_comment SET status = 'dm_sent' WHERE id = $1 AND user_id = $2`,
-      [task.comment_id, userId],
+      `UPDATE platform_auth SET health_status = 'limited', updated_at = NOW() WHERE id = $1`,
+      [task.account_id],
+    );
+    await query(
+      `UPDATE growth_watch_state
+       SET enabled = false, status = 'paused', error_msg = $2, updated_at = NOW()
+       WHERE account_id = $1`,
+      [task.account_id, `风控熔断：${payload.error_msg}`.slice(0, 500)],
     );
   }
-  return result.rows[0] || null;
+  return task;
 }
 
 export async function getDmStats(userId: number) {
@@ -626,4 +760,435 @@ export async function getDmStats(userId: number) {
     [userId],
   );
   return result.rows[0];
+}
+
+/* ---------------- 值守：线索 / 聊天记录 / 账号值守状态 ---------------- */
+
+export async function listGrowthLeads(
+  userId: number,
+  filters: { accountId?: number; stage?: string; limit?: number },
+) {
+  const params: any[] = [userId];
+  const where: string[] = ['l.user_id = $1'];
+  if (filters.accountId) {
+    params.push(filters.accountId);
+    where.push(`l.account_id = $${params.length}`);
+  }
+  if (filters.stage) {
+    params.push(filters.stage);
+    where.push(`l.stage = $${params.length}`);
+  }
+  params.push(Math.max(1, Math.min(300, Number(filters.limit) || 200)));
+  const result = await query(
+    `SELECT l.*, pa.account_name, c.content AS comment_content, c.video_url AS comment_video_url,
+            (SELECT COUNT(*)::int FROM growth_message m WHERE m.lead_id = l.id) AS message_count
+     FROM growth_lead l
+     LEFT JOIN platform_auth pa ON pa.id = l.account_id
+     LEFT JOIN growth_comment c ON c.id = l.comment_id
+     WHERE ${where.join(' AND ')}
+     ORDER BY COALESCE(l.last_message_at, l.created_at) DESC
+     LIMIT $${params.length}`,
+    params,
+  );
+  return result.rows;
+}
+
+export async function getLeadMessages(userId: number, leadId: number) {
+  const lead = await query(
+    `SELECT l.*, pa.account_name FROM growth_lead l
+     LEFT JOIN platform_auth pa ON pa.id = l.account_id
+     WHERE l.id = $1 AND l.user_id = $2`,
+    [leadId, userId],
+  );
+  if (!lead.rows[0]) return null;
+  const messages = await query(
+    `SELECT id, direction, content, sent_at, account_id
+     FROM growth_message WHERE lead_id = $1 AND user_id = $2
+     ORDER BY sent_at ASC, id ASC LIMIT 500`,
+    [leadId, userId],
+  );
+  if (lead.rows[0].unread_count > 0) {
+    await query(
+      `UPDATE growth_lead SET unread_count = 0, updated_at = NOW() WHERE id = $1 AND user_id = $2`,
+      [leadId, userId],
+    );
+    lead.rows[0].unread_count = 0;
+  }
+  return { lead: lead.rows[0], messages: messages.rows };
+}
+
+export async function updateGrowthLead(
+  userId: number,
+  leadId: number,
+  input: { auto_reply?: boolean; stage?: string },
+) {
+  const sets: string[] = ['updated_at = NOW()'];
+  const params: any[] = [];
+  const push = (sql: string, value: any) => {
+    params.push(value);
+    sets.push(`${sql} = $${params.length}`);
+  };
+  if (input.auto_reply !== undefined) push('auto_reply', input.auto_reply);
+  if (input.stage !== undefined) push('stage', input.stage);
+  if (params.length === 0) return null;
+  params.push(leadId, userId);
+  const result = await query(
+    `UPDATE growth_lead SET ${sets.join(', ')}
+     WHERE id = $${params.length - 1} AND user_id = $${params.length}
+     RETURNING *`,
+    params,
+  );
+  return result.rows[0] || null;
+}
+
+/** 人工在「私信与线索」里回复：生成 approved 私信任务，由 Worker 发送 */
+export async function createLeadReplyTask(userId: number, leadId: number, content: string) {
+  const text = String(content || '').trim();
+  if (!text) return { error: '回复内容不能为空' as const };
+  const leadResult = await query(
+    `SELECT * FROM growth_lead WHERE id = $1 AND user_id = $2`,
+    [leadId, userId],
+  );
+  const lead = leadResult.rows[0];
+  if (!lead) return { error: '线索不存在' as const };
+  if (!lead.account_id) return { error: '该线索未归属账号，无法回复' as const };
+  if (!lead.profile_url) return { error: '缺少对方主页链接，无法发起私信' as const };
+
+  // 已有排队中的回复则复用，避免值守多轮扫描重复建任务
+  const existing = await query(
+    `SELECT * FROM growth_dm_task
+     WHERE user_id = $1 AND lead_id = $2 AND status IN ('pending_approval', 'approved', 'sending')
+     ORDER BY created_at DESC LIMIT 1`,
+    [userId, leadId],
+  );
+  if (existing.rows[0]) return { task: existing.rows[0], existed: true };
+
+  const capResult = await query(
+    `SELECT COUNT(*)::int AS sent FROM growth_dm_task
+     WHERE user_id = $1 AND account_id = $2 AND status = 'sent' AND sent_at::date = CURRENT_DATE`,
+    [userId, lead.account_id],
+  );
+  if ((capResult.rows[0]?.sent || 0) >= DM_DAILY_CAP) {
+    return { error: `该账号今日私信已达上限（${DM_DAILY_CAP} 条）` as const };
+  }
+
+  const result = await query(
+    `INSERT INTO growth_dm_task
+       (user_id, comment_id, lead_id, lead_name, lead_profile_url, platform, account_id, content, status, source)
+     VALUES ($1,$2,$3,$4,$5,'dy',$6,$7,'approved','reply')
+     RETURNING *`,
+    [userId, lead.comment_id || null, lead.id, lead.user_name || '抖音用户', lead.profile_url, lead.account_id, text],
+  );
+  return { task: result.rows[0] };
+}
+
+/** 列出账号值守状态（缺失的行自动补齐） */
+export async function listWatchStates(userId: number) {
+  await query(
+    `INSERT INTO growth_watch_state (account_id, user_id)
+     SELECT pa.id, $1 FROM platform_auth pa
+     WHERE pa.platform = 'dy' AND pa.platform_type = 'growth' AND pa.user_id = $2::text
+     ON CONFLICT (account_id) DO NOTHING`,
+    [userId, String(userId)],
+  );
+  const result = await query(
+    `SELECT w.*, pa.account_name, pa.avatar_url, pa.health_status
+     FROM growth_watch_state w
+     JOIN platform_auth pa ON pa.id = w.account_id
+     WHERE w.user_id = $1
+     ORDER BY pa.created_at DESC`,
+    [userId],
+  );
+  return result.rows;
+}
+
+export async function updateWatchState(
+  userId: number,
+  accountId: number,
+  input: { enabled?: boolean; interval_minutes?: number },
+) {
+  const sets: string[] = ['updated_at = NOW()'];
+  const params: any[] = [];
+  const push = (sql: string, value: any) => {
+    params.push(value);
+    sets.push(`${sql} = $${params.length}`);
+  };
+  if (input.enabled !== undefined) {
+    push('enabled', input.enabled);
+    if (input.enabled) sets.push(`status = 'idle'`, `error_msg = NULL`);
+  }
+  if (input.interval_minutes !== undefined) {
+    push('interval_minutes', Math.max(3, Math.min(180, Number(input.interval_minutes) || 10)));
+  }
+  params.push(accountId, userId);
+  const result = await query(
+    `UPDATE growth_watch_state SET ${sets.join(', ')}
+     WHERE account_id = $${params.length - 1} AND user_id = $${params.length}
+     RETURNING *`,
+    params,
+  );
+  return result.rows[0] || null;
+}
+
+/** Worker 领取到期值守账号（含登录态与代理） */
+export async function dequeueWatchAccount(userId: number) {
+  // 兼容旧账号：补齐值守配置行
+  await query(
+    `INSERT INTO growth_watch_state (account_id, user_id)
+     SELECT pa.id, $1 FROM platform_auth pa
+     WHERE pa.platform = 'dy' AND pa.platform_type = 'growth' AND pa.user_id = $2::text
+     ON CONFLICT (account_id) DO NOTHING`,
+    [userId, String(userId)],
+  );
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // 回收异常中断的值守
+    await client.query(
+      `UPDATE growth_watch_state
+       SET status = 'idle', updated_at = NOW()
+       WHERE status = 'running' AND updated_at < NOW() - INTERVAL '15 minutes'`,
+    );
+    const picked = await client.query(
+      `WITH due AS (
+         SELECT w.account_id FROM growth_watch_state w
+         JOIN platform_auth pa ON pa.id = w.account_id
+         WHERE w.user_id = $1
+           AND w.enabled = true
+           AND pa.storage_state IS NOT NULL
+           AND COALESCE(pa.health_status, 'normal') = 'normal'
+           AND (w.last_check_at IS NULL OR w.last_check_at < NOW() - (w.interval_minutes || ' minutes')::interval)
+           AND (w.status <> 'running' OR w.updated_at < NOW() - INTERVAL '15 minutes')
+           AND EXISTS (
+             SELECT 1 FROM growth_dm_task d
+             WHERE d.account_id = w.account_id AND d.status = 'sent'
+           )
+         ORDER BY w.last_check_at NULLS FIRST
+         LIMIT 1
+       )
+       UPDATE growth_watch_state w
+       SET status = 'running', last_check_at = NOW(), updated_at = NOW(), error_msg = NULL
+       FROM due
+       WHERE w.account_id = due.account_id
+       RETURNING w.account_id, w.interval_minutes`,
+      [userId],
+    );
+    const row = picked.rows[0];
+    if (!row) {
+      await client.query('COMMIT');
+      return null;
+    }
+    const detail = await client.query(
+      `SELECT pa.id AS account_id, pa.account_name, pa.storage_state,
+              pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
+       FROM platform_auth pa
+       LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+       WHERE pa.id = $1`,
+      [row.account_id],
+    );
+    await client.query('COMMIT');
+    const account = detail.rows[0];
+    if (!account) return null;
+    let proxy = null;
+    if (account.proxy_endpoint) {
+      let password = account.proxy_password || '';
+      try { password = decrypt(password); } catch { /* 兼容明文存量数据 */ }
+      proxy = { endpoint: account.proxy_endpoint, username: account.proxy_username || '', password };
+    }
+    delete account.proxy_password;
+    return { ...account, account_proxy: proxy, interval_minutes: row.interval_minutes };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export interface WatchConversationInput {
+  user_key?: string;
+  user_name?: string;
+  user_avatar?: string;
+  profile_url?: string;
+  messages?: Array<{ direction?: string; content: string; msg_key?: string }>;
+}
+
+/**
+ * 上报值守扫描到的会话与消息。
+ * - 线索按「账号 + 用户」归属，回信才会出现在「私信与线索」
+ * - 自动关联该账号此前发出的私信任务，回填开场白与评论意向
+ * - 返回 newInbound > 0 的线索，供上层做 AI 判断是否自动回复
+ */
+export async function reportWatchInbound(
+  userId: number,
+  accountId: number,
+  conversations: WatchConversationInput[],
+) {
+  const accountCheck = await query(
+    `SELECT id FROM platform_auth WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
+    [accountId, String(userId)],
+  );
+  if (!accountCheck.rows[0]) return { error: '账号不存在' as const };
+
+  const results: Array<{
+    lead: any;
+    newInbound: number;
+    needsReply: boolean;
+    recentMessages: Array<{ direction: string; content: string }>;
+  }> = [];
+  for (const conv of Array.isArray(conversations) ? conversations : []) {
+    const messages = (Array.isArray(conv.messages) ? conv.messages : [])
+      .map((m) => String(m?.content || '').trim())
+      .filter(Boolean)
+      .slice(-30);
+    if (messages.length === 0) continue;
+
+    const userKey = String(conv.user_key || conv.profile_url || conv.user_name || '').trim().slice(0, 160);
+    if (!userKey) continue;
+    const userName = String(conv.user_name || '抖音用户').slice(0, 128);
+    const profileUrl = String(conv.profile_url || '').slice(0, 1000);
+    const lastMessage = messages[messages.length - 1];
+
+    // 1) upsert 线索（回信才创建）
+    let leadResult = await query(
+      `INSERT INTO growth_lead
+         (user_id, account_id, platform, platform_user_key, user_name, user_avatar, profile_url,
+          last_message, last_message_at, unread_count)
+       VALUES ($1,$2,'dy',$3,$4,$5,$6,$7,NOW(),0)
+       ON CONFLICT (user_id, account_id, platform, platform_user_key)
+       DO UPDATE SET
+         user_name = CASE WHEN EXCLUDED.user_name <> '抖音用户' THEN EXCLUDED.user_name ELSE growth_lead.user_name END,
+         user_avatar = COALESCE(NULLIF(EXCLUDED.user_avatar, ''), growth_lead.user_avatar),
+         profile_url = COALESCE(NULLIF(EXCLUDED.profile_url, ''), growth_lead.profile_url),
+         updated_at = NOW()
+       RETURNING *`,
+      [userId, accountId, userKey, userName, conv.user_avatar || '', profileUrl, lastMessage],
+    );
+    let lead = leadResult.rows[0];
+    if (!lead) continue;
+
+    // 2) 关联此前私信任务，回填评论意向与开场白
+    if (!lead.comment_id) {
+      const dmResult = await query(
+        `SELECT d.id, d.comment_id, d.content, d.sent_at
+         FROM growth_dm_task d
+         WHERE d.user_id = $1 AND d.account_id = $2 AND d.status = 'sent'
+           AND (d.lead_profile_url = $3 OR d.lead_name = $4)
+         ORDER BY d.sent_at DESC
+         LIMIT 1`,
+        [userId, accountId, profileUrl, userName],
+      );
+      if (dmResult.rows[0]) {
+        const dm = dmResult.rows[0];
+        const comment = dm.comment_id
+          ? (await query(
+              `SELECT intent_level, intent_score, matched_keywords, demand_summary, content
+               FROM growth_comment WHERE id = $1`,
+              [dm.comment_id],
+            )).rows[0]
+          : null;
+        leadResult = await query(
+          `UPDATE growth_lead
+           SET comment_id = COALESCE($3, comment_id),
+               dm_task_id = $4,
+               intent_level = COALESCE($5, intent_level),
+               intent_score = COALESCE($6, intent_score),
+               matched_keywords = COALESCE($7, matched_keywords),
+               demand_summary = COALESCE($8, demand_summary),
+               updated_at = NOW()
+           WHERE id = $1 AND user_id = $2
+           RETURNING *`,
+          [
+            lead.id, userId, dm.comment_id || null, dm.id,
+            comment?.intent_level || null, comment?.intent_score || null,
+            comment?.matched_keywords ? JSON.stringify(comment.matched_keywords) : null,
+            comment?.demand_summary || null,
+          ],
+        );
+        lead = leadResult.rows[0] || lead;
+        if (comment?.content) lead.comment_content = comment.content;
+        // 回填我方的开场私信，聊天记录从第一条开始完整呈现
+        const outKey = `out-${crypto.createHash('sha1').update(String(dm.content)).digest('hex').slice(0, 32)}`;
+        await query(
+          `INSERT INTO growth_message (user_id, lead_id, account_id, direction, content, msg_key, sent_at)
+           VALUES ($1,$2,$3,'out',$4,$5,COALESCE($6, NOW()))
+           ON CONFLICT (lead_id, direction, msg_key) WHERE msg_key IS NOT NULL DO NOTHING`,
+          [userId, lead.id, accountId, dm.content, outKey, dm.sent_at],
+        );
+      }
+    }
+
+    // 3) 消息入库（按 msg_key 去重）
+    let newInbound = 0;
+    for (const item of conv.messages || []) {
+      const content = String(item?.content || '').trim();
+      if (!content) continue;
+      const direction = item?.direction === 'out' ? 'out' : 'in';
+      const msgKey = String(item?.msg_key || '').trim()
+        || `${direction}-${crypto.createHash('sha1').update(content).digest('hex').slice(0, 32)}`;
+      const inserted = await query(
+        `INSERT INTO growth_message (user_id, lead_id, account_id, direction, content, msg_key)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (lead_id, direction, msg_key) WHERE msg_key IS NOT NULL DO NOTHING
+         RETURNING id`,
+        [userId, lead.id, accountId, direction, content, msgKey],
+      );
+      if (inserted.rows[0] && direction === 'in') newInbound += 1;
+    }
+
+    if (newInbound > 0) {
+      const updated = await query(
+        `UPDATE growth_lead
+         SET last_message = $3, last_message_at = NOW(),
+             unread_count = unread_count + $4,
+             stage = CASE WHEN stage = 'new' THEN 'chatting' ELSE stage END,
+             updated_at = NOW()
+         WHERE id = $1 AND user_id = $2
+         RETURNING *`,
+        [lead.id, userId, lastMessage, newInbound],
+      );
+      lead = updated.rows[0] || lead;
+    }
+
+    // 最近对话 + 是否需要我方回复（最后一条是对方消息才回）
+    const recent = await query(
+      `SELECT direction, content FROM growth_message
+       WHERE lead_id = $1 ORDER BY sent_at DESC, id DESC LIMIT 12`,
+      [lead.id],
+    );
+    const recentMessages = recent.rows.reverse();
+    const gate = await query(
+      `SELECT
+         (SELECT MAX(sent_at) FROM growth_message WHERE lead_id = $1 AND direction = 'in') AS last_in,
+         (SELECT MAX(sent_at) FROM growth_message WHERE lead_id = $1 AND direction = 'out') AS last_out`,
+      [lead.id],
+    );
+    const lastIn = gate.rows[0]?.last_in ? new Date(gate.rows[0].last_in).getTime() : 0;
+    const lastOut = gate.rows[0]?.last_out ? new Date(gate.rows[0].last_out).getTime() : 0;
+    const needsReply = newInbound > 0 && lastIn > 0 && (!lastOut || lastIn >= lastOut);
+
+    // AI 判定需要原始评论作为上下文
+    if (!lead.comment_content && lead.comment_id) {
+      const c = await query(`SELECT content FROM growth_comment WHERE id = $1`, [lead.comment_id]);
+      if (c.rows[0]?.content) lead.comment_content = c.rows[0].content;
+    }
+
+    results.push({ lead, newInbound, needsReply, recentMessages });
+  }
+  return { leads: results };
+}
+
+export async function completeWatch(
+  userId: number,
+  accountId: number,
+  payload: { status: 'done' | 'failed'; error_msg?: string },
+) {
+  const result = await query(
+    `UPDATE growth_watch_state
+     SET status = $3, error_msg = $4, updated_at = NOW()
+     WHERE account_id = $1 AND user_id = $2
+     RETURNING *`,
+    [accountId, userId, payload.status === 'done' ? 'idle' : 'error', payload.error_msg || null],
+  );
+  return result.rows[0] || null;
 }
