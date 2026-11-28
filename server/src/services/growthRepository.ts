@@ -20,6 +20,9 @@ export interface GrowthCommentInput {
   reply_count?: number;
   region?: string;
   comment_time?: string;
+  video_url?: string;
+  video_title?: string;
+  source_keyword?: string;
 }
 
 export interface GrowthCommentScore {
@@ -79,12 +82,105 @@ export async function listGrowthAccounts(userId: number) {
             daily_limit, last_query_count, last_used_at, created_at
      FROM platform_auth
      WHERE platform = 'dy'
-       AND platform_type IN ('publish', 'both')
-       AND (user_id = $1::text OR user_id IS NULL)
+       AND platform_type = 'growth'
+       AND user_id = $1::text
      ORDER BY created_at DESC`,
     [String(userId)],
   );
   return result.rows;
+}
+
+/** Growth 模块独立绑定抖音账号（platform_type='growth'，内容中枢不可见） */
+export async function createGrowthAccount(
+  userId: number,
+  input: {
+    platform?: string;
+    account_name: string;
+    storage_state: any;
+    avatar_url?: string;
+    expires_at?: string;
+  },
+) {
+  const result = await query(
+    `INSERT INTO platform_auth
+       (user_id, platform, account_name, storage_state, avatar_url, expires_at, platform_type, status)
+     VALUES ($1::text, $2, $3, $4, $5, $6, 'growth', 'active')
+     RETURNING id, platform, account_name, avatar_url, status, health_status, created_at`,
+    [
+      String(userId),
+      input.platform || 'dy',
+      input.account_name || '抖音账号',
+      typeof input.storage_state === 'string' ? input.storage_state : JSON.stringify(input.storage_state),
+      input.avatar_url || '',
+      input.expires_at || null,
+    ],
+  );
+  return result.rows[0];
+}
+
+export async function updateGrowthAccount(
+  userId: number,
+  accountId: number,
+  input: {
+    account_name?: string;
+    storage_state?: any;
+    avatar_url?: string;
+    expires_at?: string;
+    status?: string;
+    health_status?: string;
+  },
+) {
+  const sets: string[] = ['updated_at = NOW()'];
+  const params: any[] = [];
+  const push = (sql: string, value: any) => {
+    params.push(value);
+    sets.push(`${sql} = $${params.length}`);
+  };
+  if (input.account_name !== undefined) push('account_name', input.account_name);
+  if (input.storage_state !== undefined) {
+    push('storage_state', typeof input.storage_state === 'string' ? input.storage_state : JSON.stringify(input.storage_state));
+  }
+  if (input.avatar_url !== undefined) push('avatar_url', input.avatar_url);
+  if (input.expires_at !== undefined) push('expires_at', input.expires_at || null);
+  if (input.status !== undefined) push('status', input.status);
+  if (input.health_status !== undefined) push('health_status', input.health_status);
+  params.push(accountId, String(userId));
+  const result = await query(
+    `UPDATE platform_auth SET ${sets.join(', ')}
+     WHERE id = $${params.length - 1} AND user_id = $${params.length}::text AND platform_type = 'growth'
+     RETURNING id, platform, account_name, avatar_url, status, health_status, created_at`,
+    params,
+  );
+  return result.rows[0] || null;
+}
+
+export async function deleteGrowthAccount(userId: number, accountId: number) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // 任务保留，但解除账号引用，避免外键阻塞解绑
+    await client.query(
+      `UPDATE growth_comment_task SET account_id = NULL WHERE account_id = $1 AND user_id = $2`,
+      [accountId, userId],
+    );
+    await client.query(
+      `UPDATE growth_dm_task SET account_id = NULL WHERE account_id = $1 AND user_id = $2`,
+      [accountId, userId],
+    );
+    const result = await client.query(
+      `DELETE FROM platform_auth
+       WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'
+       RETURNING id`,
+      [accountId, String(userId)],
+    );
+    await client.query('COMMIT');
+    return Boolean(result.rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /* ---------------- 评论监控任务 ---------------- */
@@ -96,11 +192,20 @@ export async function createCommentTask(
     target_type?: string;
     target_url?: string;
     keyword?: string;
+    keywords?: string[];
+    benchmarks?: string[];
+    scope_industry?: string;
+    scope_region?: string;
+    needs?: string;
+    search_mode?: string;
+    video_limit?: number;
+    comments_per_video?: number;
+    ai_profile?: any;
     account_id?: number;
     max_comments?: number;
   },
 ) {
-  // 未指定账号时自动取第一个抖音账号，避免任务下发后无登录态可用
+  // 未指定账号时自动取第一个 Growth 抖音账号，避免任务下发后无登录态可用
   let accountId = input.account_id;
   if (!accountId) {
     const accounts = await listGrowthAccounts(userId);
@@ -108,17 +213,28 @@ export async function createCommentTask(
   }
   const result = await query(
     `INSERT INTO growth_comment_task
-       (user_id, name, target_type, target_url, keyword, account_id, max_comments, status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'draft')
+       (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
+        scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
+        ai_profile, account_id, max_comments, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'draft')
      RETURNING *`,
     [
       userId,
       input.name,
-      input.target_type || 'video',
+      input.target_type || 'search',
       input.target_url || null,
       input.keyword || null,
+      JSON.stringify(input.keywords || []),
+      JSON.stringify(input.benchmarks || []),
+      input.scope_industry || null,
+      input.scope_region || null,
+      input.needs || null,
+      input.search_mode || 'keyword',
+      Math.max(1, Math.min(50, Number(input.video_limit) || 10)),
+      Math.max(10, Math.min(200, Number(input.comments_per_video) || 50)),
+      input.ai_profile ? JSON.stringify(input.ai_profile) : null,
       accountId || null,
-      Math.max(1, Math.min(500, Number(input.max_comments) || 100)),
+      Math.max(1, Math.min(2000, Number(input.max_comments) || 300)),
     ],
   );
   return result.rows[0];
@@ -240,12 +356,16 @@ export async function completeCommentTask(
         const scored = scoreGrowthComment(content);
         const result = await client.query(
           `INSERT INTO growth_comment
-             (user_id, task_id, platform, video_url, comment_key, author_name, author_avatar,
-              author_profile_url, content, like_count, reply_count, region, comment_time,
-              intent_score, intent_level, matched_keywords, demand_summary)
-           VALUES ($1,$2,'dy',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+             (user_id, task_id, platform, video_url, video_title, source_keyword, comment_key,
+              author_name, author_avatar, author_profile_url, content, like_count, reply_count,
+              region, comment_time, intent_score, intent_level, matched_keywords, demand_summary)
+           VALUES ($1,$2,'dy',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
            ON CONFLICT (user_id, platform, comment_key)
            DO UPDATE SET
+             task_id = EXCLUDED.task_id,
+             video_url = EXCLUDED.video_url,
+             video_title = EXCLUDED.video_title,
+             source_keyword = EXCLUDED.source_keyword,
              like_count = EXCLUDED.like_count,
              reply_count = EXCLUDED.reply_count,
              content = EXCLUDED.content,
@@ -257,7 +377,9 @@ export async function completeCommentTask(
           [
             userId,
             taskId,
-            task.target_url || null,
+            item.video_url || task.target_url || null,
+            item.video_title || '',
+            item.source_keyword || '',
             key,
             item.author_name || '抖音用户',
             item.author_avatar || '',

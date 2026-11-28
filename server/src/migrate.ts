@@ -3931,6 +3931,19 @@ export async function migrate() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_dm_task_user ON growth_dm_task(user_id, status)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_dm_task_account ON growth_dm_task(account_id, sent_at)`);
 
+    // v1.1 任务维度升级：范围 / 关键词 / 对标账号 / 需求 / AI 推荐快照
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS keywords JSONB`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS benchmarks JSONB`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS scope_industry VARCHAR(128)`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS scope_region VARCHAR(128)`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS needs TEXT`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS search_mode VARCHAR(16) DEFAULT 'keyword'`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS video_limit INTEGER DEFAULT 10`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS comments_per_video INTEGER DEFAULT 50`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS ai_profile JSONB`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS video_title VARCHAR(256)`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS source_keyword VARCHAR(128)`);
+
     console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（growth_comment_task / growth_comment / growth_dm_task）');
 
     console.log('[Migrate] 数据库迁移完成');
