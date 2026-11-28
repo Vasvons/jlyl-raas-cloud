@@ -3860,6 +3860,79 @@ export async function migrate() {
     console.log('[Migrate] v3.z 小红书 P4 独立客户体系表创建/验证完成（xhs_customer / xhs_knowledge / xhs_image + 6 列）');
     console.log('[Migrate] v2.13.0 图文卡片列创建/验证完成（xhs_note_meta.card_designs / xhs_cover_template.design）');
 
+    // ============ 聚量AI获客 · 浏览器闭环（v1）============
+    // 评论监控任务 → 评论入库 → 私信任务 → 桌面端浏览器执行
+    // 说明：v1 不依赖抖音开放平台 API，账号复用 platform_auth（platform='dy'）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_comment_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        target_type VARCHAR(16) NOT NULL DEFAULT 'video',
+        target_url TEXT,
+        keyword VARCHAR(128),
+        platform VARCHAR(16) DEFAULT 'dy',
+        account_id INTEGER REFERENCES platform_auth(id),
+        max_comments INTEGER DEFAULT 100,
+        status VARCHAR(16) DEFAULT 'draft',
+        last_run_at TIMESTAMP,
+        error_msg TEXT,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_task_user ON growth_comment_task(user_id, status)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_comment (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        task_id INTEGER REFERENCES growth_comment_task(id) ON DELETE CASCADE,
+        platform VARCHAR(16) DEFAULT 'dy',
+        video_url TEXT,
+        comment_key VARCHAR(128) NOT NULL,
+        author_name VARCHAR(128),
+        author_avatar TEXT,
+        author_profile_url TEXT,
+        content TEXT NOT NULL,
+        like_count INTEGER DEFAULT 0,
+        reply_count INTEGER DEFAULT 0,
+        region VARCHAR(64),
+        comment_time VARCHAR(64),
+        intent_score INTEGER DEFAULT 0,
+        intent_level VARCHAR(2) DEFAULT 'C',
+        matched_keywords JSONB,
+        demand_summary TEXT,
+        status VARCHAR(16) DEFAULT 'new',
+        created_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, platform, comment_key)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_task ON growth_comment(task_id)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_user_level ON growth_comment(user_id, intent_level, status)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_dm_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        comment_id BIGINT REFERENCES growth_comment(id),
+        lead_name VARCHAR(128),
+        lead_profile_url TEXT,
+        platform VARCHAR(16) DEFAULT 'dy',
+        account_id INTEGER REFERENCES platform_auth(id),
+        content TEXT NOT NULL,
+        status VARCHAR(16) DEFAULT 'pending_approval',
+        error_msg TEXT,
+        sent_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_dm_task_user ON growth_dm_task(user_id, status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_dm_task_account ON growth_dm_task(account_id, sent_at)`);
+
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（growth_comment_task / growth_comment / growth_dm_task）');
+
     console.log('[Migrate] 数据库迁移完成');
   } finally {
     client.release();

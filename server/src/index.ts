@@ -20,6 +20,7 @@ import platformAuthRoutes from './routes/platformAuth';
 import workerLogRoutes from './routes/workerLog';
 import aeoRoutes from './routes/aeo';
 import contentRoutes from './routes/content';
+import growthRoutes from './routes/growth';
 import agentRoutes from './routes/agent';
 import updateRoutes from './routes/update';
 import subscriptionRoutes, { wechatNotifyHandler } from './routes/subscription';
@@ -369,6 +370,7 @@ app.use('/platform-auth', platformAuthRoutes);
 app.use('/real-collect/logs', workerLogRoutes);
 app.use('/aeo', aeoRoutes);
 app.use('/content', contentRoutes);
+app.use('/growth', growthRoutes);
 // 注意：Nginx 配置 `proxy_pass http://127.0.0.1:3002/;`（末尾带 /）会剥离 /api/ 前缀
 // 因此后端路由注册时不能带 /api 前缀，与其他路由保持一致
 app.use('/agent', agentRoutes);
