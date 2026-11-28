@@ -33,6 +33,14 @@ import {
   dequeueWatchAccount,
   reportWatchInbound,
   completeWatch,
+  listGrowthAgents,
+  createGrowthAgent,
+  updateGrowthAgent,
+  deleteGrowthAgent,
+  bindAgentAccounts,
+  getGrowthAgentForAccount,
+  runCommentTaskBatch,
+  cancelCommentTaskBatch,
 } from '../services/growthRepository';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -93,6 +101,58 @@ router.delete('/accounts/:id', async (req, res) => {
     const ok = await deleteGrowthAccount(getUserId(req), Number(req.params.id));
     if (!ok) return fail(res, '账号不存在', 404);
     res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 业务员智能体 ---------------- */
+
+router.get('/agents', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthAgents(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/agents', async (req, res) => {
+  try {
+    const { name } = req.body || {};
+    if (!name || !String(name).trim()) return fail(res, '请填写业务员名称');
+    const agent = await createGrowthAgent(getUserId(req), { ...req.body, name: String(name).trim() });
+    res.json({ code: 200, data: agent });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/agents/:id', async (req, res) => {
+  try {
+    const agent = await updateGrowthAgent(getUserId(req), Number(req.params.id), req.body || {});
+    if (!agent) return fail(res, '业务员不存在', 404);
+    res.json({ code: 200, data: agent });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/agents/:id', async (req, res) => {
+  try {
+    const ok = await deleteGrowthAgent(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '业务员不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/agents/:id/accounts', async (req, res) => {
+  try {
+    const { account_ids } = req.body || {};
+    const result = await bindAgentAccounts(getUserId(req), Number(req.params.id), account_ids || []);
+    if ('error' in result) return fail(res, String(result.error || '保存失败'), 404);
+    res.json({ code: 200, data: result });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -263,7 +323,7 @@ router.post('/comment-tasks', async (req, res) => {
     const {
       name, target_type, target_url, keyword, keywords, benchmarks,
       scope_industry, scope_region, needs, search_mode, video_limit,
-      comments_per_video, ai_profile, account_id, max_comments, auto_dm,
+      comments_per_video, ai_profile, account_id, agent_id, max_comments, auto_dm,
     } = req.body || {};
     if (!name || !String(name).trim()) return fail(res, '请填写任务名称');
     const type = target_type || 'search';
@@ -273,7 +333,7 @@ router.post('/comment-tasks', async (req, res) => {
       const bm = Array.isArray(benchmarks) ? benchmarks.filter(Boolean) : [];
       if (kw.length === 0 && bm.length === 0) return fail(res, '请至少填写一个关键词或对标账号');
     }
-    const task = await createCommentTask(userId, {
+    const result = await createCommentTask(userId, {
       name: String(name).trim(),
       target_type: type,
       target_url,
@@ -288,10 +348,33 @@ router.post('/comment-tasks', async (req, res) => {
       comments_per_video: comments_per_video ? Number(comments_per_video) : undefined,
       ai_profile,
       account_id: account_id ? Number(account_id) : undefined,
+      agent_id: agent_id ? Number(agent_id) : undefined,
       max_comments: max_comments ? Number(max_comments) : undefined,
       auto_dm: auto_dm !== false,
     });
-    res.json({ code: 200, data: task });
+    if ('error' in result) return fail(res, String(result.error || '创建失败'));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* 业务员批量任务：整体启动 / 取消 */
+router.post('/comment-tasks/batch/:batchId/run', async (req, res) => {
+  try {
+    const tasks = await runCommentTaskBatch(getUserId(req), String(req.params.batchId));
+    if (tasks.length === 0) return fail(res, '该批次没有可启动的任务');
+    res.json({ code: 200, data: tasks });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comment-tasks/batch/:batchId/cancel', async (req, res) => {
+  try {
+    const tasks = await cancelCommentTaskBatch(getUserId(req), String(req.params.batchId));
+    if (tasks.length === 0) return fail(res, '该批次没有可取消的任务');
+    res.json({ code: 200, data: tasks });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -324,6 +407,7 @@ router.get('/comments', async (req, res) => {
     const list = await listComments(getUserId(req), {
       taskId: req.query.taskId ? Number(req.query.taskId) : undefined,
       accountId: req.query.accountId ? Number(req.query.accountId) : undefined,
+      agentId: req.query.agentId ? Number(req.query.agentId) : undefined,
       level: req.query.level ? String(req.query.level) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
@@ -440,6 +524,7 @@ router.get('/leads', async (req, res) => {
   try {
     const list = await listGrowthLeads(getUserId(req), {
       accountId: req.query.accountId ? Number(req.query.accountId) : undefined,
+      agentId: req.query.agentId ? Number(req.query.agentId) : undefined,
       stage: req.query.stage ? String(req.query.stage) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
     });
@@ -532,6 +617,21 @@ async function decideLeadReply(
   try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }
   if (!apiKey) return { mode: 'handoff', reply: '', reason: 'AI KEY 无效' };
 
+  // 账号归属业务员时，回复必须符合该业务员的人设与话术风格
+  const agent = lead.account_id ? await getGrowthAgentForAccount(userId, lead.account_id) : null;
+  const agentStyles = Array.isArray(agent?.style) ? agent.style.filter(Boolean).join('、') : '';
+  const agentPersona = agent
+    ? [
+        `业务员人设：${agent.name}${agent.role ? `（${agent.role}）` : ''}`,
+        agentStyles ? `沟通风格：${agentStyles}` : '',
+        agent?.intro ? `自我介绍参考：${agent.intro}` : '',
+        agent?.limits ? `能力边界与红线：${agent.limits}` : '',
+        '回复必须符合以上人设与风格，不要冒充其他人。',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
   const digest = buildKnowledgeDigest(knowledge) || '（企业智库为空）';
   const system = [
     '你是企业抖音私信客服，负责评论区截流后的私信跟进。',
@@ -539,8 +639,11 @@ async function decideLeadReply(
     '简单问题：产品有无、规格型号、库存、发货、地址、营业时间、价格区间、案例资料、怎么购买等可直接回答的问题。',
     '复杂问题（转人工）：砍价议价、投诉售后、定制方案、合同发票、要求加微信/留电话、要求上门、情绪激烈、与业务无关。',
     '自动回复要求：口语化、简短（不超过 80 字）、不承诺具体价格、不出现微信/手机号/二维码/转账等敏感词，最多反问一个问题。',
+    agentPersona,
     '只输出 JSON，不要解释：{"mode":"reply|handoff","reply":"","reason":""}',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
   const dialog = recentMessages
     .slice(-10)
     .map((m) => `${m.direction === 'out' ? '我方' : '对方'}：${m.content}`)

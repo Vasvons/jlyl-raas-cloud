@@ -4011,7 +4011,52 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS source VARCHAR(16) DEFAULT 'manual'`);
     await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS lead_id BIGINT`);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state）');
+    // v1.4 业务员智能体：人设/话术 + 分管账号 + 任务按业务员下发
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_agent (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(64) NOT NULL,
+        role VARCHAR(128),
+        style JSONB,
+        intro TEXT,
+        limits TEXT,
+        daily_limit INTEGER DEFAULT 50,
+        channels JSONB,
+        bind_knowledge BOOLEAN DEFAULT true,
+        bind_product BOOLEAN DEFAULT false,
+        status VARCHAR(16) DEFAULT 'active',
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_agent_user ON growth_agent(user_id, created_at)`);
+
+    // 账号归属业务员（一个账号只归一个业务员；删除业务员时解除绑定）
+    await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS growth_agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_pa_growth_agent ON platform_auth(growth_agent_id)`);
+
+    // 监控任务按业务员下发：batch_id 聚合同一业务员下多账号的任务
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS batch_id VARCHAR(64)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_task_batch ON growth_comment_task(batch_id)`);
+
+    // 线索 / 私信任务记录归属业务员，便于按业务员层级查看与追溯
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_lead_agent ON growth_lead(agent_id, last_message_at DESC)`);
+    await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL`);
+
+    // 历史线索回填业务员归属（仅补 NULL，不覆盖已有记录）
+    await client.query(`
+      UPDATE growth_lead l
+      SET agent_id = pa.growth_agent_id
+      FROM platform_auth pa
+      WHERE l.account_id = pa.id
+        AND l.agent_id IS NULL
+        AND pa.growth_agent_id IS NOT NULL
+    `);
+
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {
