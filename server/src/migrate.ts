@@ -2922,6 +2922,21 @@ export async function migrate() {
     );
     console.log('[Migrate] v3.6 已初始化 geo_customer 客户版板块');
 
+    // 新增「聚量AI获客」预置模块（Growth OS 总入口，桌面端 /growth 工作台）
+    // sort_order=0 使其在门户首屏排在最前，作为获客系统入口
+    await client.query(
+      `INSERT INTO module (code, name, description, icon, status, is_system, sort_order, visible_to)
+       VALUES ('growth', '聚量AI获客', 'AI 获客增长系统：内容生产 → 矩阵发布 → 评论截流 → 私信线索 → 微信承接与风控', 'RocketOutlined', 'published', TRUE, 0, '["agent"]'::jsonb)
+       ON CONFLICT (code) DO UPDATE SET
+         name = EXCLUDED.name,
+         description = EXCLUDED.description,
+         icon = EXCLUDED.icon,
+         is_system = TRUE,
+         sort_order = EXCLUDED.sort_order
+       WHERE module.is_system = TRUE`
+    );
+    console.log('[Migrate] 已初始化 growth 聚量AI获客板块');
+
     // 模块试用记录表
     await client.query(`
       CREATE TABLE IF NOT EXISTS module_trial (
