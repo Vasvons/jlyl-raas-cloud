@@ -86,18 +86,206 @@ export async function listGrowthAccounts(userId: number) {
     `SELECT pa.id, pa.platform, pa.account_name, pa.avatar_url, pa.status, pa.health_status,
             pa.daily_limit, pa.last_query_count, pa.last_used_at, pa.created_at,
             pa.growth_agent_id, ga.name AS agent_name,
+            pa.run_device_id, gd.device_name AS run_device_name,
+            pa.lease_device_id, pa.lease_expires_at,
             w.enabled AS watch_enabled, w.interval_minutes AS watch_interval,
             w.last_check_at AS watch_last_check_at, w.status AS watch_status
      FROM platform_auth pa
      LEFT JOIN growth_watch_state w ON w.account_id = pa.id
      LEFT JOIN growth_agent ga ON ga.id = pa.growth_agent_id
+     LEFT JOIN growth_device gd ON gd.machine_id = pa.run_device_id AND gd.user_id = $1::int
      WHERE pa.platform = 'dy'
        AND pa.platform_type = 'growth'
-       AND pa.user_id = $1::text
+       AND pa.user_id = $1
      ORDER BY pa.created_at DESC`,
     [String(userId)],
   );
   return result.rows;
+}
+
+/* ---------------- 运行设备（每台电脑的账号上限 / 独占租约） ---------------- */
+
+/** 设备超过该时长无心跳即视为离线 */
+export const DEVICE_ONLINE_MS = 2 * 60 * 1000;
+/** 账号独占租约时长（分钟） */
+export const ACCOUNT_LEASE_MINUTES = 3;
+
+export const GROWTH_DEVICE_DEFAULTS = { dy_limit: 3, xhs_limit: 2, browser_limit: 3 };
+
+/** 注册设备 / 刷新心跳（幂等） */
+export async function ensureGrowthDevice(
+  userId: number,
+  machineId: string,
+  deviceName?: string,
+  machineInfo?: any,
+) {
+  const result = await query(
+    `INSERT INTO growth_device (user_id, machine_id, device_name, machine_info, last_heartbeat_at, updated_at)
+     VALUES ($1, $2, $3, $4, NOW(), NOW())
+     ON CONFLICT (user_id, machine_id)
+     DO UPDATE SET
+       last_heartbeat_at = NOW(),
+       updated_at = NOW(),
+       device_name = COALESCE(EXCLUDED.device_name, growth_device.device_name),
+       machine_info = COALESCE(EXCLUDED.machine_info, growth_device.machine_info)
+     RETURNING *`,
+    [userId, machineId, deviceName || null, machineInfo ? JSON.stringify(machineInfo) : null],
+  );
+  return result.rows[0];
+}
+
+/** 设备列表：含在线状态与各平台已分配账号数 */
+export async function listGrowthDevices(userId: number) {
+  const devices = await query(
+    `SELECT * FROM growth_device WHERE user_id = $1 ORDER BY created_at ASC`,
+    [userId],
+  );
+  const counts = await query(
+    `SELECT run_device_id, platform, COUNT(*)::int AS count
+     FROM platform_auth
+     WHERE user_id = $1::text AND platform_type IN ('growth', 'both') AND run_device_id IS NOT NULL
+     GROUP BY run_device_id, platform`,
+    [String(userId)],
+  );
+  return devices.rows.map((d: any) => {
+    const dy = counts.rows.find((c: any) => c.run_device_id === d.machine_id && c.platform === 'dy');
+    const xhs = counts.rows.find((c: any) => c.run_device_id === d.machine_id && c.platform === 'xhs');
+    const last = d.last_heartbeat_at ? new Date(d.last_heartbeat_at).getTime() : 0;
+    return {
+      ...d,
+      dy_count: dy?.count || 0,
+      xhs_count: xhs?.count || 0,
+      online: Boolean(last && Date.now() - last < DEVICE_ONLINE_MS),
+    };
+  });
+}
+
+/** 更新设备名称 / 各平台上限 / 启停 */
+export async function updateGrowthDevice(
+  userId: number,
+  deviceId: number,
+  input: { device_name?: string; dy_limit?: number; xhs_limit?: number; browser_limit?: number; status?: string },
+) {
+  const sets: string[] = ['updated_at = NOW()'];
+  const params: any[] = [];
+  const push = (sql: string, value: any) => {
+    params.push(value);
+    sets.push(`${sql} = $${params.length}`);
+  };
+  if (input.device_name !== undefined) push('device_name', String(input.device_name).slice(0, 64));
+  if (input.dy_limit !== undefined) push('dy_limit', Math.max(0, Math.min(50, Number(input.dy_limit) || 0)));
+  if (input.xhs_limit !== undefined) push('xhs_limit', Math.max(0, Math.min(50, Number(input.xhs_limit) || 0)));
+  if (input.browser_limit !== undefined) {
+    push('browser_limit', Math.max(1, Math.min(10, Number(input.browser_limit) || 1)));
+  }
+  if (input.status !== undefined) push('status', input.status === 'paused' ? 'paused' : 'active');
+  params.push(deviceId, userId);
+  const result = await query(
+    `UPDATE growth_device SET ${sets.join(', ')}
+     WHERE id = $${params.length - 1} AND user_id = $${params.length}
+     RETURNING *`,
+    params,
+  );
+  return result.rows[0] || null;
+}
+
+/** 手动指定账号的运行设备（null = 自动分配）；超出设备上限时拒绝 */
+export async function bindAccountDevice(userId: number, accountId: number, machineId: string | null) {
+  const accRes = await query(
+    `SELECT id, platform, run_device_id FROM platform_auth
+     WHERE id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')`,
+    [accountId, String(userId)],
+  );
+  const acc = accRes.rows[0];
+  if (!acc) return { error: '账号不存在' as const };
+
+  if (!machineId) {
+    await query(
+      `UPDATE platform_auth SET run_device_id = NULL, lease_device_id = NULL, lease_expires_at = NULL WHERE id = $1`,
+      [accountId],
+    );
+    return { account: { id: acc.id, run_device_id: null } };
+  }
+
+  const devRes = await query(
+    `SELECT * FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active'`,
+    [userId, machineId],
+  );
+  const device = devRes.rows[0];
+  if (!device) return { error: '设备不存在或已停用，请先在该电脑启动一次浏览器 Worker 完成注册' as const };
+
+  if (acc.run_device_id !== machineId) {
+    const countRes = await query(
+      `SELECT COUNT(*)::int AS count FROM platform_auth
+       WHERE user_id = $1::text AND platform_type IN ('growth', 'both')
+         AND run_device_id = $2 AND platform = $3`,
+      [String(userId), machineId, acc.platform],
+    );
+    const limit = acc.platform === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
+    if (Number(countRes.rows[0]?.count || 0) >= limit) {
+      const label = acc.platform === 'xhs' ? '小红书' : '抖音';
+      return { error: `该设备${label}账号已达上限（${limit} 个），请换一台设备或调整该设备上限` as const };
+    }
+  }
+
+  await query(
+    `UPDATE platform_auth SET run_device_id = $2, lease_device_id = NULL, lease_expires_at = NULL WHERE id = $1`,
+    [accountId, machineId],
+  );
+  return { account: { id: acc.id, run_device_id: machineId } };
+}
+
+/**
+ * 领取账号的独占租约。
+ * - 账号已绑定其他设备 → 拒绝
+ * - 账号已被其他设备租用且未过期 → 拒绝
+ * - 账号未绑定设备且本设备该平台已达上限 → 拒绝
+ */
+async function claimAccountForDevice(
+  client: any,
+  userId: number,
+  accountId: number,
+  machineId: string,
+  platform: string,
+): Promise<boolean> {
+  if (!machineId) return true; // 旧版桌面端未上报设备标识，保持兼容
+  const devRes = await client.query(
+    `SELECT dy_limit, xhs_limit FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active'`,
+    [userId, machineId],
+  );
+  const device = devRes.rows[0];
+  if (!device) return false;
+
+  const accRes = await client.query(
+    `SELECT id, run_device_id FROM platform_auth WHERE id = $1 AND user_id = $2::text`,
+    [accountId, String(userId)],
+  );
+  const acc = accRes.rows[0];
+  if (!acc) return false;
+
+  if (!acc.run_device_id) {
+    const limit = platform === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
+    const countRes = await client.query(
+      `SELECT COUNT(*)::int AS count FROM platform_auth
+       WHERE user_id = $1::text AND platform_type IN ('growth', 'both')
+         AND run_device_id = $2 AND platform = $3`,
+      [String(userId), machineId, platform],
+    );
+    if (Number(countRes.rows[0]?.count || 0) >= limit) return false;
+  }
+
+  const claim = await client.query(
+    `UPDATE platform_auth
+     SET run_device_id = COALESCE(run_device_id, $3),
+         lease_device_id = $3,
+         lease_expires_at = NOW() + ($4 || ' minutes')::interval
+     WHERE id = $1 AND user_id = $2::text
+       AND (run_device_id IS NULL OR run_device_id = $3)
+       AND (lease_device_id IS NULL OR lease_device_id = $3 OR lease_expires_at < NOW())
+     RETURNING id`,
+    [accountId, String(userId), machineId, ACCOUNT_LEASE_MINUTES],
+  );
+  return claim.rowCount > 0;
 }
 
 /* ---------------- 业务员智能体 ---------------- */
@@ -539,7 +727,8 @@ export async function cancelCommentTaskBatch(userId: number, batchId: string) {
 }
 
 /** 桌面端领取采集任务（含账号登录态与代理） */
-export async function dequeueCommentTask(userId: number) {
+export async function dequeueCommentTask(userId: number, machineId = '') {
+  if (machineId) await ensureGrowthDevice(userId, machineId);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -549,29 +738,64 @@ export async function dequeueCommentTask(userId: number) {
        SET status = 'failed', error_msg = COALESCE(error_msg, '执行超时，已自动回收'), updated_at = NOW()
        WHERE status = 'running' AND updated_at < NOW() - INTERVAL '20 minutes'`,
     );
-    const result = await client.query(
-      `WITH picked AS (
-         UPDATE growth_comment_task
-         SET status = 'running', last_run_at = NOW(), updated_at = NOW(), error_msg = NULL
-         WHERE id = (
-           SELECT id FROM growth_comment_task
-           WHERE status = 'pending' AND user_id = $1
-           ORDER BY created_at ASC
-           LIMIT 1
-           FOR UPDATE SKIP LOCKED
-         )
-         RETURNING *
-       )
-       SELECT p.*,
-              pa.account_name, pa.storage_state,
+    if (machineId) {
+      const dev = await client.query(
+        `SELECT id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        [userId, machineId],
+      );
+      if (!dev.rows[0]) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+    }
+    const candidate = await client.query(
+      `SELECT t.id, t.account_id, pa.platform
+       FROM growth_comment_task t
+       JOIN platform_auth pa ON pa.id = t.account_id
+       WHERE t.status = 'pending' AND t.user_id = $1
+         AND ($2 = '' OR pa.run_device_id = $2 OR (
+           pa.run_device_id IS NULL AND
+           (SELECT COUNT(*) FROM platform_auth x
+            WHERE x.user_id = $1::text AND x.platform_type IN ('growth', 'both')
+              AND x.run_device_id = $2 AND x.platform = pa.platform) <
+           (SELECT CASE WHEN pa.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
+            FROM growth_device WHERE user_id = $1 AND machine_id = $2)
+         ))
+         AND ($2 = '' OR pa.lease_device_id IS NULL OR pa.lease_device_id = $2 OR pa.lease_expires_at < NOW())
+       ORDER BY t.created_at ASC
+       LIMIT 1
+       FOR UPDATE OF t SKIP LOCKED`,
+      [userId, machineId],
+    );
+    const cand = candidate.rows[0];
+    if (!cand) {
+      await client.query('COMMIT');
+      return null;
+    }
+    if (
+      cand.account_id &&
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId, String(cand.platform || 'dy')))
+    ) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    const picked = await client.query(
+      `UPDATE growth_comment_task
+       SET status = 'running', last_run_at = NOW(), updated_at = NOW(), error_msg = NULL
+       WHERE id = $1
+       RETURNING *`,
+      [cand.id],
+    );
+    const accountInfo = await client.query(
+      `SELECT pa.account_name, pa.storage_state,
               pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
-       FROM picked p
-       LEFT JOIN platform_auth pa ON pa.id = p.account_id
-       LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id`,
-      [userId],
+       FROM platform_auth pa
+       LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+       WHERE pa.id = $1`,
+      [cand.account_id],
     );
     await client.query('COMMIT');
-    const row = result.rows[0];
+    const row = { ...picked.rows[0], ...(accountInfo.rows[0] || {}) };
     if (!row) return null;
     let proxy = null;
     if (row.proxy_endpoint) {
@@ -894,7 +1118,8 @@ export async function cancelDmTask(userId: number, taskId: number) {
 }
 
 /** 桌面端领取私信任务（含账号登录态与代理） */
-export async function dequeueDmTask(userId: number) {
+export async function dequeueDmTask(userId: number, machineId = '') {
+  if (machineId) await ensureGrowthDevice(userId, machineId);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -903,37 +1128,70 @@ export async function dequeueDmTask(userId: number) {
        SET status = 'failed', error_msg = COALESCE(error_msg, '执行超时，已自动回收'), updated_at = NOW()
        WHERE status = 'sending' AND updated_at < NOW() - INTERVAL '10 minutes'`,
     );
-    const result = await client.query(
-      `WITH picked AS (
-         UPDATE growth_dm_task
-         SET status = 'sending', updated_at = NOW(), error_msg = NULL
-         WHERE id = (
-           SELECT d.id FROM growth_dm_task d
-           JOIN platform_auth a ON a.id = d.account_id
-           WHERE d.status = 'approved' AND d.user_id = $1
-             AND d.account_id IS NOT NULL
-             AND COALESCE(a.health_status, 'normal') = 'normal'
-             AND (
-               SELECT COUNT(*) FROM growth_dm_task s
-               WHERE s.user_id = $1 AND s.account_id = d.account_id
-                 AND s.status = 'sent' AND s.sent_at::date = CURRENT_DATE
-             ) < ${DM_DAILY_CAP}
-           ORDER BY d.created_at ASC
-           LIMIT 1
-           FOR UPDATE SKIP LOCKED
-         )
-         RETURNING *
-       )
-       SELECT p.*,
-              pa.account_name, pa.storage_state,
+    if (machineId) {
+      const dev = await client.query(
+        `SELECT id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        [userId, machineId],
+      );
+      if (!dev.rows[0]) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+    }
+    const candidate = await client.query(
+      `SELECT d.id, d.account_id, a.platform
+       FROM growth_dm_task d
+       JOIN platform_auth a ON a.id = d.account_id
+       WHERE d.status = 'approved' AND d.user_id = $1
+         AND d.account_id IS NOT NULL
+         AND COALESCE(a.health_status, 'normal') = 'normal'
+         AND (
+           SELECT COUNT(*) FROM growth_dm_task s
+           WHERE s.user_id = $1 AND s.account_id = d.account_id
+             AND s.status = 'sent' AND s.sent_at::date = CURRENT_DATE
+         ) < ${DM_DAILY_CAP}
+         AND ($2 = '' OR a.run_device_id = $2 OR (
+           a.run_device_id IS NULL AND
+           (SELECT COUNT(*) FROM platform_auth x
+            WHERE x.user_id = $1::text AND x.platform_type IN ('growth', 'both')
+              AND x.run_device_id = $2 AND x.platform = a.platform) <
+           (SELECT CASE WHEN a.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
+            FROM growth_device WHERE user_id = $1 AND machine_id = $2)
+         ))
+         AND ($2 = '' OR a.lease_device_id IS NULL OR a.lease_device_id = $2 OR a.lease_expires_at < NOW())
+       ORDER BY d.created_at ASC
+       LIMIT 1
+       FOR UPDATE OF d SKIP LOCKED`,
+      [userId, machineId],
+    );
+    const cand = candidate.rows[0];
+    if (!cand) {
+      await client.query('COMMIT');
+      return null;
+    }
+    if (
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId, String(cand.platform || 'dy')))
+    ) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    const picked = await client.query(
+      `UPDATE growth_dm_task
+       SET status = 'sending', updated_at = NOW(), error_msg = NULL
+       WHERE id = $1
+       RETURNING *`,
+      [cand.id],
+    );
+    const accountInfo = await client.query(
+      `SELECT pa.account_name, pa.storage_state,
               pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
-       FROM picked p
-       LEFT JOIN platform_auth pa ON pa.id = p.account_id
-       LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id`,
-      [userId],
+       FROM platform_auth pa
+       LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+       WHERE pa.id = $1`,
+      [cand.account_id],
     );
     await client.query('COMMIT');
-    const row = result.rows[0];
+    const row = { ...picked.rows[0], ...(accountInfo.rows[0] || {}) };
     if (!row) return null;
     let proxy = null;
     if (row.proxy_endpoint) {
@@ -1196,7 +1454,8 @@ export async function updateWatchState(
 }
 
 /** Worker 领取到期值守账号（含登录态与代理） */
-export async function dequeueWatchAccount(userId: number) {
+export async function dequeueWatchAccount(userId: number, machineId = '') {
+  if (machineId) await ensureGrowthDevice(userId, machineId);
   // 兼容旧账号：补齐值守配置行
   await query(
     `INSERT INTO growth_watch_state (account_id, user_id)
@@ -1214,44 +1473,73 @@ export async function dequeueWatchAccount(userId: number) {
        SET status = 'idle', updated_at = NOW()
        WHERE status = 'running' AND updated_at < NOW() - INTERVAL '15 minutes'`,
     );
-    const picked = await client.query(
-      `WITH due AS (
-         SELECT w.account_id FROM growth_watch_state w
-         JOIN platform_auth pa ON pa.id = w.account_id
-         WHERE w.user_id = $1
-           AND w.enabled = true
-           AND pa.storage_state IS NOT NULL
-           AND COALESCE(pa.health_status, 'normal') = 'normal'
-           AND (w.last_check_at IS NULL OR w.last_check_at < NOW() - (w.interval_minutes || ' minutes')::interval)
-           AND (w.status <> 'running' OR w.updated_at < NOW() - INTERVAL '15 minutes')
-           AND EXISTS (
-             SELECT 1 FROM growth_dm_task d
-             WHERE d.account_id = w.account_id AND d.status = 'sent'
-           )
-         ORDER BY w.last_check_at NULLS FIRST
-         LIMIT 1
-       )
-       UPDATE growth_watch_state w
-       SET status = 'running', last_check_at = NOW(), updated_at = NOW(), error_msg = NULL
-       FROM due
-       WHERE w.account_id = due.account_id
-       RETURNING w.account_id, w.interval_minutes`,
-      [userId],
+    if (machineId) {
+      const dev = await client.query(
+        `SELECT id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        [userId, machineId],
+      );
+      if (!dev.rows[0]) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+    }
+    const candidate = await client.query(
+      `SELECT w.account_id, pa.platform
+       FROM growth_watch_state w
+       JOIN platform_auth pa ON pa.id = w.account_id
+       WHERE w.user_id = $1
+         AND w.enabled = true
+         AND pa.storage_state IS NOT NULL
+         AND COALESCE(pa.health_status, 'normal') = 'normal'
+         AND (w.last_check_at IS NULL OR w.last_check_at < NOW() - (w.interval_minutes || ' minutes')::interval)
+         AND (w.status <> 'running' OR w.updated_at < NOW() - INTERVAL '15 minutes')
+         AND EXISTS (
+           SELECT 1 FROM growth_dm_task d
+           WHERE d.account_id = w.account_id AND d.status = 'sent'
+         )
+         AND ($2 = '' OR pa.run_device_id = $2 OR (
+           pa.run_device_id IS NULL AND
+           (SELECT COUNT(*) FROM platform_auth x
+            WHERE x.user_id = $1::text AND x.platform_type IN ('growth', 'both')
+              AND x.run_device_id = $2 AND x.platform = pa.platform) <
+           (SELECT CASE WHEN pa.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
+            FROM growth_device WHERE user_id = $1 AND machine_id = $2)
+         ))
+         AND ($2 = '' OR pa.lease_device_id IS NULL OR pa.lease_device_id = $2 OR pa.lease_expires_at < NOW())
+       ORDER BY w.last_check_at NULLS FIRST
+       LIMIT 1
+       FOR UPDATE OF w SKIP LOCKED`,
+      [userId, machineId],
     );
-    const row = picked.rows[0];
-    if (!row) {
+    const cand = candidate.rows[0];
+    if (!cand) {
       await client.query('COMMIT');
       return null;
     }
+    if (
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId, String(cand.platform || 'dy')))
+    ) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    const picked = await client.query(
+      `UPDATE growth_watch_state
+       SET status = 'running', last_check_at = NOW(), updated_at = NOW(), error_msg = NULL
+       WHERE account_id = $1
+       RETURNING account_id, interval_minutes`,
+      [cand.account_id],
+    );
     const detail = await client.query(
       `SELECT pa.id AS account_id, pa.account_name, pa.storage_state,
               pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
        FROM platform_auth pa
        LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
        WHERE pa.id = $1`,
-      [row.account_id],
+      [cand.account_id],
     );
     await client.query('COMMIT');
+    const row = picked.rows[0];
+    if (!row) return null;
     const account = detail.rows[0];
     if (!account) return null;
     let proxy = null;

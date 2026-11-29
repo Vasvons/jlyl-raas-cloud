@@ -4046,6 +4046,31 @@ export async function migrate() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_lead_agent ON growth_lead(agent_id, last_message_at DESC)`);
     await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL`);
 
+    // v1.5 设备运行上限：每台电脑可运行的获客账号数 + 账号独占租约
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_device (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        machine_id VARCHAR(128) NOT NULL,
+        device_name VARCHAR(64),
+        dy_limit INTEGER DEFAULT 3,
+        xhs_limit INTEGER DEFAULT 2,
+        browser_limit INTEGER DEFAULT 3,
+        status VARCHAR(16) DEFAULT 'active',
+        machine_info JSONB,
+        last_heartbeat_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, machine_id)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_device_user ON growth_device(user_id, last_heartbeat_at DESC)`);
+    // 账号归属运行设备（跨设备同步账号池，但同一账号同一时间只允许一台设备运行）
+    await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS run_device_id VARCHAR(128)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_pa_run_device ON platform_auth(run_device_id)`);
+    await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_device_id VARCHAR(128)`);
+    await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMP`);
+
     // 历史线索回填业务员归属（仅补 NULL，不覆盖已有记录）
     await client.query(`
       UPDATE growth_lead l
@@ -4056,7 +4081,7 @@ export async function migrate() {
         AND pa.growth_agent_id IS NOT NULL
     `);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent）');
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent / device）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

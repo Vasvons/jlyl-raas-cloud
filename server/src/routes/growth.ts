@@ -41,6 +41,10 @@ import {
   getGrowthAgentForAccount,
   runCommentTaskBatch,
   cancelCommentTaskBatch,
+  ensureGrowthDevice,
+  listGrowthDevices,
+  updateGrowthDevice,
+  bindAccountDevice,
 } from '../services/growthRepository';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -56,6 +60,13 @@ function getUserId(req: Request): number {
 
 function fail(res: Response, message: string, status = 400) {
   res.status(status).json({ code: status, message });
+}
+
+/** Worker 设备标识：优先 query.machine_id，其次 X-Device-Id 头 */
+function getMachineId(req: Request): string {
+  const fromQuery = req.query.machine_id;
+  const fromHeader = req.headers['x-device-id'];
+  return String(Array.isArray(fromQuery) ? fromQuery[0] : fromQuery || fromHeader || '').slice(0, 128);
 }
 
 /* ---------------- 账号 ---------------- */
@@ -101,6 +112,61 @@ router.delete('/accounts/:id', async (req, res) => {
     const ok = await deleteGrowthAccount(getUserId(req), Number(req.params.id));
     if (!ok) return fail(res, '账号不存在', 404);
     res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 运行设备（每台电脑的账号上限） ---------------- */
+
+router.get('/devices', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthDevices(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/devices/register', async (req, res) => {
+  try {
+    const { machine_id, device_name, machine_info } = req.body || {};
+    const machineId = String(machine_id || '').slice(0, 128);
+    if (!machineId) return fail(res, '缺少 machine_id');
+    const device = await ensureGrowthDevice(getUserId(req), machineId, device_name, machine_info);
+    res.json({ code: 200, data: device });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/devices/heartbeat', async (req, res) => {
+  try {
+    const { machine_id, machine_info } = req.body || {};
+    const machineId = String(machine_id || '').slice(0, 128);
+    if (!machineId) return fail(res, '缺少 machine_id');
+    const device = await ensureGrowthDevice(getUserId(req), machineId, undefined, machine_info);
+    res.json({ code: 200, data: { id: device.id, last_heartbeat_at: device.last_heartbeat_at } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/devices/:id', async (req, res) => {
+  try {
+    const device = await updateGrowthDevice(getUserId(req), Number(req.params.id), req.body || {});
+    if (!device) return fail(res, '设备不存在', 404);
+    res.json({ code: 200, data: device });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/accounts/:id/device', async (req, res) => {
+  try {
+    const machineId = req.body?.machine_id ? String(req.body.machine_id).slice(0, 128) : null;
+    const result = await bindAccountDevice(getUserId(req), Number(req.params.id), machineId);
+    if ('error' in result) return fail(res, String(result.error || '绑定失败'));
+    res.json({ code: 200, data: result });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -474,7 +540,7 @@ router.post('/dm-tasks/:id/cancel', async (req, res) => {
 
 router.get('/worker/comment-task', async (req, res) => {
   try {
-    const task = await dequeueCommentTask(getUserId(req));
+    const task = await dequeueCommentTask(getUserId(req), getMachineId(req));
     res.json({ code: 200, data: task });
   } catch (err: any) {
     fail(res, err.message, 500);
@@ -499,7 +565,7 @@ router.post('/worker/comment-task/:id/result', async (req, res) => {
 
 router.get('/worker/dm-task', async (req, res) => {
   try {
-    const task = await dequeueDmTask(getUserId(req));
+    const task = await dequeueDmTask(getUserId(req), getMachineId(req));
     res.json({ code: 200, data: task });
   } catch (err: any) {
     fail(res, err.message, 500);
@@ -693,7 +759,7 @@ async function decideLeadReply(
 
 router.get('/worker/watch-account', async (req, res) => {
   try {
-    res.json({ code: 200, data: await dequeueWatchAccount(getUserId(req)) });
+    res.json({ code: 200, data: await dequeueWatchAccount(getUserId(req), getMachineId(req)) });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
