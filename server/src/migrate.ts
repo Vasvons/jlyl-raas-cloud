@@ -4071,8 +4071,20 @@ export async function migrate() {
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_device_id VARCHAR(128)`);
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMP`);
 
-    // v1.6 账号池合并：历史获客专属账号并入发布账号池（growth → both），内容中枢可见
-    await client.query(`UPDATE platform_auth SET platform_type = 'both' WHERE platform_type = 'growth'`);
+    // v1.6 修正：模块完全独立。此前被误升级为 both 的获客账号回退为 growth（仅限已被获客使用的账号）
+    await client.query(`
+      UPDATE platform_auth pa
+      SET platform_type = 'growth'
+      WHERE pa.platform_type = 'both'
+        AND (
+          pa.growth_agent_id IS NOT NULL
+          OR pa.run_device_id IS NOT NULL
+          OR EXISTS (SELECT 1 FROM growth_watch_state w WHERE w.account_id = pa.id)
+          OR EXISTS (SELECT 1 FROM growth_comment c WHERE c.account_id = pa.id)
+          OR EXISTS (SELECT 1 FROM growth_dm_task d WHERE d.account_id = pa.id)
+          OR EXISTS (SELECT 1 FROM growth_lead l WHERE l.account_id = pa.id)
+        )
+    `);
 
     // 历史线索回填业务员归属（仅补 NULL，不覆盖已有记录）
     await client.query(`

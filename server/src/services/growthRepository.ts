@@ -95,7 +95,7 @@ export async function listGrowthAccounts(userId: number) {
      LEFT JOIN growth_agent ga ON ga.id = pa.growth_agent_id
      LEFT JOIN growth_device gd ON gd.machine_id = pa.run_device_id AND gd.user_id = $1::int
      WHERE pa.platform IN ('dy', 'xhs')
-       AND pa.platform_type IN ('growth', 'both')
+       AND pa.platform_type = 'growth'
        AND pa.user_id = $1
      ORDER BY pa.created_at DESC`,
     [String(userId)],
@@ -143,7 +143,7 @@ export async function listGrowthDevices(userId: number) {
   const counts = await query(
     `SELECT run_device_id, platform, COUNT(*)::int AS count
      FROM platform_auth
-     WHERE user_id = $1::text AND platform_type IN ('growth', 'both') AND run_device_id IS NOT NULL
+     WHERE user_id = $1::text AND platform_type = 'growth' AND run_device_id IS NOT NULL
      GROUP BY run_device_id, platform`,
     [String(userId)],
   );
@@ -193,7 +193,7 @@ export async function updateGrowthDevice(
 export async function bindAccountDevice(userId: number, accountId: number, machineId: string | null) {
   const accRes = await query(
     `SELECT id, platform, run_device_id FROM platform_auth
-     WHERE id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')`,
+     WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
     [accountId, String(userId)],
   );
   const acc = accRes.rows[0];
@@ -217,7 +217,7 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
   if (acc.run_device_id !== machineId) {
     const countRes = await query(
       `SELECT COUNT(*)::int AS count FROM platform_auth
-       WHERE user_id = $1::text AND platform_type IN ('growth', 'both')
+       WHERE user_id = $1::text AND platform_type = 'growth'
          AND run_device_id = $2 AND platform = $3`,
       [String(userId), machineId, acc.platform],
     );
@@ -267,7 +267,7 @@ async function claimAccountForDevice(
     const limit = platform === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
     const countRes = await client.query(
       `SELECT COUNT(*)::int AS count FROM platform_auth
-       WHERE user_id = $1::text AND platform_type IN ('growth', 'both')
+       WHERE user_id = $1::text AND platform_type = 'growth'
          AND run_device_id = $2 AND platform = $3`,
       [String(userId), machineId, platform],
     );
@@ -294,7 +294,7 @@ export async function listGrowthAgents(userId: number) {
   const agents = await query(
     `SELECT a.*,
             (SELECT COUNT(*)::int FROM platform_auth pa
-              WHERE pa.growth_agent_id = a.id AND pa.platform_type IN ('growth', 'both')) AS account_count,
+              WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth') AS account_count,
             (SELECT COUNT(*)::int FROM growth_lead l WHERE l.agent_id = a.id AND l.user_id = a.user_id) AS lead_count
      FROM growth_agent a
      WHERE a.user_id = $1
@@ -304,7 +304,7 @@ export async function listGrowthAgents(userId: number) {
   const accounts = await query(
     `SELECT id, account_name, avatar_url, health_status, growth_agent_id
      FROM platform_auth
-     WHERE platform IN ('dy', 'xhs') AND platform_type IN ('growth', 'both') AND user_id = $1::text
+     WHERE platform IN ('dy', 'xhs') AND platform_type = 'growth' AND user_id = $1::text
      ORDER BY created_at DESC`,
     [String(userId)],
   );
@@ -402,7 +402,7 @@ export async function deleteGrowthAgent(userId: number, agentId: number) {
     await client.query('BEGIN');
     await client.query(
       `UPDATE platform_auth SET growth_agent_id = NULL
-       WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')`,
+       WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
       [agentId, String(userId)],
     );
     const result = await client.query(
@@ -429,14 +429,14 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
     await client.query('BEGIN');
     await client.query(
       `UPDATE platform_auth SET growth_agent_id = NULL
-       WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')`,
+       WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
       [agentId, String(userId)],
     );
     if (ids.length > 0) {
       await client.query(
         `UPDATE platform_auth SET growth_agent_id = $1
          WHERE id = ANY($2::int[]) AND user_id = $3::text
-           AND platform IN ('dy', 'xhs') AND platform_type IN ('growth', 'both')`,
+           AND platform IN ('dy', 'xhs') AND platform_type = 'growth'`,
         [agentId, ids, String(userId)],
       );
     }
@@ -449,7 +449,7 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
   }
   const accounts = await query(
     `SELECT id, account_name, avatar_url, health_status FROM platform_auth
-     WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')
+     WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type = 'growth'
      ORDER BY created_at DESC`,
     [agentId, String(userId)],
   );
@@ -461,13 +461,13 @@ export async function getGrowthAgentForAccount(userId: number, accountId: number
   const result = await query(
     `SELECT ga.* FROM growth_agent ga
      JOIN platform_auth pa ON pa.growth_agent_id = ga.id
-     WHERE pa.id = $1 AND pa.user_id = $2::text AND pa.platform_type IN ('growth', 'both')`,
+     WHERE pa.id = $1 AND pa.user_id = $2::text AND pa.platform_type = 'growth'`,
     [accountId, String(userId)],
   );
   return result.rows[0] || null;
 }
 
-/** 绑定平台账号（platform_type='both'：获客与内容中枢共用同一账号池） */
+/** Growth 模块独立绑定平台账号（platform_type='growth'，其他模块不可见、不可接入） */
 export async function createGrowthAccount(
   userId: number,
   input: {
@@ -481,7 +481,7 @@ export async function createGrowthAccount(
   const result = await query(
     `INSERT INTO platform_auth
        (user_id, platform, account_name, storage_state, avatar_url, expires_at, platform_type, status)
-     VALUES ($1::text, $2, $3, $4, $5, $6, 'both', 'active')
+     VALUES ($1::text, $2, $3, $4, $5, $6, 'growth', 'active')
      RETURNING id, platform, platform_type, account_name, avatar_url, status, health_status, created_at`,
     [
       String(userId),
@@ -533,7 +533,7 @@ export async function updateGrowthAccount(
   params.push(accountId, String(userId));
   const result = await query(
     `UPDATE platform_auth SET ${sets.join(', ')}
-     WHERE id = $${params.length - 1} AND user_id = $${params.length}::text AND platform_type IN ('growth', 'both')
+     WHERE id = $${params.length - 1} AND user_id = $${params.length}::text AND platform_type = 'growth'
      RETURNING id, platform, platform_type, account_name, avatar_url, status, health_status, created_at`,
     params,
   );
@@ -541,22 +541,20 @@ export async function updateGrowthAccount(
 }
 
 /**
- * 从获客移除账号。
- * - 账号池合并后（platform_type='both'）：只降级为 publish，内容中枢的发布账号保留
- * - 旧版获客专属账号（platform_type='growth'）：直接删除
+ * 解绑获客账号（仅限本模块 platform_type='growth' 的账号）。
+ * 模块之间完全独立，不会删除或影响其他模块的账号。
  */
 export async function deleteGrowthAccount(userId: number, accountId: number) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const accRes = await client.query(
-      `SELECT platform_type FROM platform_auth
-       WHERE id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')
+      `SELECT id FROM platform_auth
+       WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'
        FOR UPDATE`,
       [accountId, String(userId)],
     );
-    const acc = accRes.rows[0];
-    if (!acc) {
+    if (!accRes.rows[0]) {
       await client.query('ROLLBACK');
       return { found: false, downgraded: false };
     }
@@ -574,20 +572,6 @@ export async function deleteGrowthAccount(userId: number, accountId: number) {
       [accountId, userId],
     );
     await client.query(`DELETE FROM growth_watch_state WHERE account_id = $1`, [accountId]);
-
-    if (acc.platform_type === 'both') {
-      await client.query(
-        `UPDATE platform_auth
-         SET platform_type = 'publish', growth_agent_id = NULL,
-             run_device_id = NULL, lease_device_id = NULL, lease_expires_at = NULL,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [accountId],
-      );
-      await client.query('COMMIT');
-      return { found: true, downgraded: true };
-    }
-
     await client.query(`DELETE FROM platform_auth WHERE id = $1`, [accountId]);
     await client.query('COMMIT');
     return { found: true, downgraded: false };
@@ -597,42 +581,6 @@ export async function deleteGrowthAccount(userId: number, accountId: number) {
   } finally {
     client.release();
   }
-}
-
-/** 可接入获客的发布账号（抖音 / 小红书，尚未接入获客） */
-export async function listAttachableGrowthAccounts(userId: number) {
-  const result = await query(
-    `SELECT id, platform, account_name, avatar_url, status, health_status, created_at
-     FROM platform_auth
-     WHERE user_id = $1::text AND platform_type = 'publish' AND platform IN ('dy', 'xhs')
-     ORDER BY created_at DESC`,
-    [String(userId)],
-  );
-  return result.rows;
-}
-
-/** 把已有发布账号接入获客：platform_type publish → both（复用同一行，登录态不复制） */
-export async function attachGrowthAccount(userId: number, accountId: number) {
-  const accRes = await query(
-    `SELECT id, platform, account_name FROM platform_auth
-     WHERE id = $1 AND user_id = $2::text AND platform_type = 'publish' AND platform IN ('dy', 'xhs')`,
-    [accountId, String(userId)],
-  );
-  const acc = accRes.rows[0];
-  if (!acc) return { error: '可接入的发布账号不存在' as const };
-  await query(
-    `UPDATE platform_auth SET platform_type = 'both', updated_at = NOW() WHERE id = $1`,
-    [accountId],
-  );
-  if (acc.platform === 'dy') {
-    await query(
-      `INSERT INTO growth_watch_state (account_id, user_id, enabled, interval_minutes)
-       VALUES ($1, $2, true, 10)
-       ON CONFLICT (account_id) DO NOTHING`,
-      [accountId, userId],
-    );
-  }
-  return { account: acc };
 }
 
 /* ---------------- 评论监控任务 ---------------- */
@@ -674,7 +622,7 @@ export async function createCommentTask(
     const accounts = await query(
       `SELECT id FROM platform_auth
        WHERE growth_agent_id = $1 AND user_id = $2::text
-         AND platform = 'dy' AND platform_type IN ('growth', 'both')
+         AND platform = 'dy' AND platform_type = 'growth'
        ORDER BY created_at ASC`,
       [agentId, String(userId)],
     );
@@ -815,11 +763,11 @@ export async function dequeueCommentTask(userId: number, machineId = '') {
        FROM growth_comment_task t
        JOIN platform_auth pa ON pa.id = t.account_id
        WHERE t.status = 'pending' AND t.user_id = $1
-         AND pa.platform_type IN ('growth', 'both')
+         AND pa.platform_type = 'growth'
          AND ($2 = '' OR pa.run_device_id = $2 OR (
            pa.run_device_id IS NULL AND
            (SELECT COUNT(*) FROM platform_auth x
-            WHERE x.user_id = $1::text AND x.platform_type IN ('growth', 'both')
+            WHERE x.user_id = $1::text AND x.platform_type = 'growth'
               AND x.run_device_id = $2 AND x.platform = pa.platform) <
            (SELECT CASE WHEN pa.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
             FROM growth_device WHERE user_id = $1 AND machine_id = $2)
@@ -1207,7 +1155,7 @@ export async function dequeueDmTask(userId: number, machineId = '') {
        JOIN platform_auth a ON a.id = d.account_id
        WHERE d.status = 'approved' AND d.user_id = $1
          AND d.account_id IS NOT NULL
-         AND a.platform_type IN ('growth', 'both')
+         AND a.platform_type = 'growth'
          AND COALESCE(a.health_status, 'normal') = 'normal'
          AND (
            SELECT COUNT(*) FROM growth_dm_task s
@@ -1217,7 +1165,7 @@ export async function dequeueDmTask(userId: number, machineId = '') {
          AND ($2 = '' OR a.run_device_id = $2 OR (
            a.run_device_id IS NULL AND
            (SELECT COUNT(*) FROM platform_auth x
-            WHERE x.user_id = $1::text AND x.platform_type IN ('growth', 'both')
+            WHERE x.user_id = $1::text AND x.platform_type = 'growth'
               AND x.run_device_id = $2 AND x.platform = a.platform) <
            (SELECT CASE WHEN a.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
             FROM growth_device WHERE user_id = $1 AND machine_id = $2)
@@ -1474,7 +1422,7 @@ export async function listWatchStates(userId: number) {
   await query(
     `INSERT INTO growth_watch_state (account_id, user_id)
      SELECT pa.id, $1 FROM platform_auth pa
-     WHERE pa.platform = 'dy' AND pa.platform_type IN ('growth', 'both') AND pa.user_id = $2::text
+     WHERE pa.platform = 'dy' AND pa.platform_type = 'growth' AND pa.user_id = $2::text
      ON CONFLICT (account_id) DO NOTHING`,
     [userId, String(userId)],
   );
@@ -1524,7 +1472,7 @@ export async function dequeueWatchAccount(userId: number, machineId = '') {
   await query(
     `INSERT INTO growth_watch_state (account_id, user_id)
      SELECT pa.id, $1 FROM platform_auth pa
-     WHERE pa.platform = 'dy' AND pa.platform_type IN ('growth', 'both') AND pa.user_id = $2::text
+     WHERE pa.platform = 'dy' AND pa.platform_type = 'growth' AND pa.user_id = $2::text
      ON CONFLICT (account_id) DO NOTHING`,
     [userId, String(userId)],
   );
@@ -1553,7 +1501,7 @@ export async function dequeueWatchAccount(userId: number, machineId = '') {
        JOIN platform_auth pa ON pa.id = w.account_id
        WHERE w.user_id = $1
          AND w.enabled = true
-         AND pa.platform_type IN ('growth', 'both')
+         AND pa.platform_type = 'growth'
          AND pa.storage_state IS NOT NULL
          AND COALESCE(pa.health_status, 'normal') = 'normal'
          AND (w.last_check_at IS NULL OR w.last_check_at < NOW() - (w.interval_minutes || ' minutes')::interval)
@@ -1565,7 +1513,7 @@ export async function dequeueWatchAccount(userId: number, machineId = '') {
          AND ($2 = '' OR pa.run_device_id = $2 OR (
            pa.run_device_id IS NULL AND
            (SELECT COUNT(*) FROM platform_auth x
-            WHERE x.user_id = $1::text AND x.platform_type IN ('growth', 'both')
+            WHERE x.user_id = $1::text AND x.platform_type = 'growth'
               AND x.run_device_id = $2 AND x.platform = pa.platform) <
            (SELECT CASE WHEN pa.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
             FROM growth_device WHERE user_id = $1 AND machine_id = $2)
@@ -1644,7 +1592,7 @@ export async function reportWatchInbound(
 ) {
   const accountCheck = await query(
     `SELECT id, growth_agent_id FROM platform_auth
-     WHERE id = $1 AND user_id = $2::text AND platform_type IN ('growth', 'both')`,
+     WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
     [accountId, String(userId)],
   );
   if (!accountCheck.rows[0]) return { error: '账号不存在' as const };

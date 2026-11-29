@@ -45,8 +45,6 @@ import {
   listGrowthDevices,
   updateGrowthDevice,
   bindAccountDevice,
-  listAttachableGrowthAccounts,
-  attachGrowthAccount,
 } from '../services/growthRepository';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -115,26 +113,6 @@ router.delete('/accounts/:id', async (req, res) => {
     const result = await deleteGrowthAccount(getUserId(req), Number(req.params.id));
     if (!result.found) return fail(res, '账号不存在', 404);
     res.json({ code: 200, data: { deleted: true, downgraded: result.downgraded } });
-  } catch (err: any) {
-    fail(res, err.message, 500);
-  }
-});
-
-/* ---------------- 账号池合并：接入已有发布账号 ---------------- */
-
-router.get('/attach-candidates', async (req, res) => {
-  try {
-    res.json({ code: 200, data: await listAttachableGrowthAccounts(getUserId(req)) });
-  } catch (err: any) {
-    fail(res, err.message, 500);
-  }
-});
-
-router.post('/accounts/:id/attach', async (req, res) => {
-  try {
-    const result = await attachGrowthAccount(getUserId(req), Number(req.params.id));
-    if ('error' in result) return fail(res, String(result.error || '接入失败'), 404);
-    res.json({ code: 200, data: result });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
