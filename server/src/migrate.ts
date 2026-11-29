@@ -4071,6 +4071,9 @@ export async function migrate() {
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_device_id VARCHAR(128)`);
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMP`);
 
+    // v1.6 账号池合并：历史获客专属账号并入发布账号池（growth → both），内容中枢可见
+    await client.query(`UPDATE platform_auth SET platform_type = 'both' WHERE platform_type = 'growth'`);
+
     // 历史线索回填业务员归属（仅补 NULL，不覆盖已有记录）
     await client.query(`
       UPDATE growth_lead l
