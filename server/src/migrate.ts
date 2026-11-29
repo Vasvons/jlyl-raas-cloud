@@ -4071,6 +4071,57 @@ export async function migrate() {
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_device_id VARCHAR(128)`);
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMP`);
 
+    // v1.7 设备 ↔ 业务员严格一对一：每台设备由一个业务员负责，账号归属跟随设备
+    await client.query(`
+      ALTER TABLE growth_device
+      ADD COLUMN IF NOT EXISTS agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL
+    `);
+    // 一个业务员只能负责一台设备
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_growth_device_agent
+      ON growth_device(user_id, agent_id) WHERE agent_id IS NOT NULL
+    `);
+
+    // 任务池：未派单任务 status='pool'，派单时记录时间
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_task_pool ON growth_comment_task(user_id, status)`);
+
+    // 保守回填：设备上的账号全部属于同一业务员时，自动把设备绑定到该业务员
+    // 同一业务员有多台候选设备时只取一台，避免触发「一业务员一台设备」唯一索引
+    await client.query(`
+      UPDATE growth_device d
+      SET agent_id = x.agent_id, updated_at = NOW()
+      FROM (
+        SELECT DISTINCT ON (user_id, agent_id) user_id, machine_id, agent_id
+        FROM (
+          SELECT pa.user_id::int AS user_id, pa.run_device_id AS machine_id,
+                 MIN(pa.growth_agent_id) AS agent_id
+          FROM platform_auth pa
+          WHERE pa.platform_type = 'growth'
+            AND pa.run_device_id IS NOT NULL
+            AND pa.growth_agent_id IS NOT NULL
+          GROUP BY pa.user_id, pa.run_device_id
+          HAVING COUNT(DISTINCT pa.growth_agent_id) = 1
+        ) base
+        ORDER BY user_id, agent_id, machine_id
+      ) x
+      WHERE d.user_id = x.user_id
+        AND d.machine_id = x.machine_id
+        AND d.agent_id IS NULL
+    `);
+
+    // 设备已绑定业务员时，把该设备上未分配业务员的账号归入该业务员
+    await client.query(`
+      UPDATE platform_auth pa
+      SET growth_agent_id = d.agent_id
+      FROM growth_device d
+      WHERE pa.platform_type = 'growth'
+        AND d.agent_id IS NOT NULL
+        AND pa.run_device_id = d.machine_id
+        AND pa.user_id::text = d.user_id::text
+        AND pa.growth_agent_id IS NULL
+    `);
+
     // v1.6 修正：模块完全独立。此前被误升级为 both 的获客账号回退为 growth（仅限已被获客使用的账号）
     await client.query(`
       UPDATE platform_auth pa

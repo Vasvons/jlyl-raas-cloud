@@ -134,10 +134,14 @@ export async function ensureGrowthDevice(
   return result.rows[0];
 }
 
-/** 设备列表：含在线状态与各平台已分配账号数 */
+/** 设备列表：含负责业务员、在线状态与各平台已分配账号数 */
 export async function listGrowthDevices(userId: number) {
   const devices = await query(
-    `SELECT * FROM growth_device WHERE user_id = $1 ORDER BY created_at ASC`,
+    `SELECT d.*, ga.name AS agent_name
+     FROM growth_device d
+     LEFT JOIN growth_agent ga ON ga.id = d.agent_id
+     WHERE d.user_id = $1
+     ORDER BY d.created_at ASC`,
     [userId],
   );
   const counts = await query(
@@ -160,39 +164,121 @@ export async function listGrowthDevices(userId: number) {
   });
 }
 
-/** 更新设备名称 / 各平台上限 / 启停 */
+/** 更新设备名称 / 各平台上限 / 启停 / 负责业务员（严格一对一） */
 export async function updateGrowthDevice(
   userId: number,
   deviceId: number,
-  input: { device_name?: string; dy_limit?: number; xhs_limit?: number; browser_limit?: number; status?: string },
+  input: {
+    device_name?: string;
+    dy_limit?: number;
+    xhs_limit?: number;
+    browser_limit?: number;
+    status?: string;
+    agent_id?: number | null;
+  },
 ) {
-  const sets: string[] = ['updated_at = NOW()'];
-  const params: any[] = [];
-  const push = (sql: string, value: any) => {
-    params.push(value);
-    sets.push(`${sql} = $${params.length}`);
-  };
-  if (input.device_name !== undefined) push('device_name', String(input.device_name).slice(0, 64));
-  if (input.dy_limit !== undefined) push('dy_limit', Math.max(0, Math.min(50, Number(input.dy_limit) || 0)));
-  if (input.xhs_limit !== undefined) push('xhs_limit', Math.max(0, Math.min(50, Number(input.xhs_limit) || 0)));
-  if (input.browser_limit !== undefined) {
-    push('browser_limit', Math.max(1, Math.min(10, Number(input.browser_limit) || 1)));
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const devRes = await client.query(
+      `SELECT * FROM growth_device WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [deviceId, userId],
+    );
+    const device = devRes.rows[0];
+    if (!device) {
+      await client.query('ROLLBACK');
+      return { error: '设备不存在' as const };
+    }
+
+    let nextAgentId: number | null | undefined = undefined;
+    if (input.agent_id !== undefined) {
+      nextAgentId = input.agent_id === null ? null : Number(input.agent_id);
+      if (nextAgentId !== null) {
+        const agentRes = await client.query(
+          `SELECT id, name FROM growth_agent WHERE id = $1 AND user_id = $2`,
+          [nextAgentId, userId],
+        );
+        if (!agentRes.rows[0]) {
+          await client.query('ROLLBACK');
+          return { error: '业务员不存在' as const };
+        }
+        const otherRes = await client.query(
+          `SELECT device_name, machine_id FROM growth_device
+           WHERE user_id = $1 AND agent_id = $2 AND id <> $3`,
+          [userId, nextAgentId, deviceId],
+        );
+        if (otherRes.rows[0]) {
+          const other = otherRes.rows[0];
+          await client.query('ROLLBACK');
+          return {
+            error: `该业务员已负责设备「${other.device_name || String(other.machine_id).slice(0, 10)}」，一位业务员只能负责一台设备` as const,
+          };
+        }
+      } else {
+        const countRes = await client.query(
+          `SELECT COUNT(*)::int AS count FROM platform_auth
+           WHERE user_id = $1::text AND platform_type = 'growth' AND run_device_id = $2`,
+          [String(userId), device.machine_id],
+        );
+        const count = Number(countRes.rows[0]?.count || 0);
+        if (count > 0) {
+          await client.query('ROLLBACK');
+          return {
+            error: `该设备还有 ${count} 个账号，请先在「获客账号」把账号移到其他设备或解除绑定，再解除业务员` as const,
+          };
+        }
+      }
+    }
+
+    const sets: string[] = ['updated_at = NOW()'];
+    const params: any[] = [];
+    const push = (sql: string, value: any) => {
+      params.push(value);
+      sets.push(`${sql} = $${params.length}`);
+    };
+    if (input.device_name !== undefined) push('device_name', String(input.device_name).slice(0, 64));
+    if (input.dy_limit !== undefined) push('dy_limit', Math.max(0, Math.min(50, Number(input.dy_limit) || 0)));
+    if (input.xhs_limit !== undefined) push('xhs_limit', Math.max(0, Math.min(50, Number(input.xhs_limit) || 0)));
+    if (input.browser_limit !== undefined) {
+      push('browser_limit', Math.max(1, Math.min(10, Number(input.browser_limit) || 1)));
+    }
+    if (input.status !== undefined) push('status', input.status === 'paused' ? 'paused' : 'active');
+    if (nextAgentId !== undefined) push('agent_id', nextAgentId);
+    params.push(deviceId, userId);
+    const result = await client.query(
+      `UPDATE growth_device SET ${sets.join(', ')}
+       WHERE id = $${params.length - 1} AND user_id = $${params.length}
+       RETURNING *`,
+      params,
+    );
+
+    // 设备换业务员时，设备上的账号同步归属新业务员；解除业务员时账号一并解绑
+    if (nextAgentId !== undefined && nextAgentId !== device.agent_id) {
+      await client.query(
+        `UPDATE platform_auth
+         SET growth_agent_id = $1, lease_device_id = NULL, lease_expires_at = NULL
+         WHERE user_id = $2::text AND platform_type = 'growth' AND run_device_id = $3`,
+        [nextAgentId, String(userId), device.machine_id],
+      );
+    }
+
+    await client.query('COMMIT');
+    return { device: result.rows[0] };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
-  if (input.status !== undefined) push('status', input.status === 'paused' ? 'paused' : 'active');
-  params.push(deviceId, userId);
-  const result = await query(
-    `UPDATE growth_device SET ${sets.join(', ')}
-     WHERE id = $${params.length - 1} AND user_id = $${params.length}
-     RETURNING *`,
-    params,
-  );
-  return result.rows[0] || null;
 }
 
-/** 手动指定账号的运行设备（null = 自动分配）；超出设备上限时拒绝 */
+/**
+ * 手动指定账号的运行设备（null = 未分配，不执行任务）。
+ * 账号归属业务员跟随设备：绑定设备即归属该设备的业务员。
+ */
 export async function bindAccountDevice(userId: number, accountId: number, machineId: string | null) {
   const accRes = await query(
-    `SELECT id, platform, run_device_id FROM platform_auth
+    `SELECT id, platform, run_device_id, lease_device_id, lease_expires_at FROM platform_auth
      WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
     [accountId, String(userId)],
   );
@@ -201,10 +287,13 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
 
   if (!machineId) {
     await query(
-      `UPDATE platform_auth SET run_device_id = NULL, lease_device_id = NULL, lease_expires_at = NULL WHERE id = $1`,
+      `UPDATE platform_auth
+       SET run_device_id = NULL, growth_agent_id = NULL,
+           lease_device_id = NULL, lease_expires_at = NULL
+       WHERE id = $1`,
       [accountId],
     );
-    return { account: { id: acc.id, run_device_id: null } };
+    return { account: { id: acc.id, run_device_id: null, growth_agent_id: null } };
   }
 
   const devRes = await query(
@@ -213,6 +302,16 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
   );
   const device = devRes.rows[0];
   if (!device) return { error: '设备不存在或已停用，请先在该电脑启动一次浏览器 Worker 完成注册' as const };
+  if (!device.agent_id) return { error: '该设备还未绑定业务员，请先在「获客账号 → 运行设备」为设备指定业务员' as const };
+
+  if (
+    acc.lease_device_id &&
+    acc.lease_device_id !== machineId &&
+    acc.lease_expires_at &&
+    new Date(acc.lease_expires_at).getTime() > Date.now()
+  ) {
+    return { error: '该账号正在其他设备执行任务，请等任务结束后再切换设备' as const };
+  }
 
   if (acc.run_device_id !== machineId) {
     const countRes = await query(
@@ -228,62 +327,54 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
     }
   }
 
-  await query(
-    `UPDATE platform_auth SET run_device_id = $2, lease_device_id = NULL, lease_expires_at = NULL WHERE id = $1`,
-    [accountId, machineId],
+  const result = await query(
+    `UPDATE platform_auth
+     SET run_device_id = $2, growth_agent_id = $3,
+         lease_device_id = NULL, lease_expires_at = NULL
+     WHERE id = $1
+     RETURNING id, run_device_id, growth_agent_id`,
+    [accountId, machineId, device.agent_id],
   );
-  return { account: { id: acc.id, run_device_id: machineId } };
+  return { account: result.rows[0] };
 }
 
 /**
  * 领取账号的独占租约。
- * - 账号已绑定其他设备 → 拒绝
- * - 账号已被其他设备租用且未过期 → 拒绝
- * - 账号未绑定设备且本设备该平台已达上限 → 拒绝
+ * 严格模式：账号必须已绑定本设备，且账号归属本设备的业务员。
  */
 async function claimAccountForDevice(
   client: any,
   userId: number,
   accountId: number,
   machineId: string,
-  platform: string,
 ): Promise<boolean> {
   if (!machineId) return true; // 旧版桌面端未上报设备标识，保持兼容
   const devRes = await client.query(
-    `SELECT dy_limit, xhs_limit FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active'`,
+    `SELECT agent_id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active'`,
     [userId, machineId],
   );
   const device = devRes.rows[0];
-  if (!device) return false;
+  if (!device?.agent_id) return false;
 
   const accRes = await client.query(
-    `SELECT id, run_device_id FROM platform_auth WHERE id = $1 AND user_id = $2::text`,
+    `SELECT id, run_device_id, growth_agent_id FROM platform_auth
+     WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
     [accountId, String(userId)],
   );
   const acc = accRes.rows[0];
   if (!acc) return false;
-
-  if (!acc.run_device_id) {
-    const limit = platform === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
-    const countRes = await client.query(
-      `SELECT COUNT(*)::int AS count FROM platform_auth
-       WHERE user_id = $1::text AND platform_type = 'growth'
-         AND run_device_id = $2 AND platform = $3`,
-      [String(userId), machineId, platform],
-    );
-    if (Number(countRes.rows[0]?.count || 0) >= limit) return false;
-  }
+  if (acc.run_device_id !== machineId) return false;
+  if (Number(acc.growth_agent_id) !== Number(device.agent_id)) return false;
 
   const claim = await client.query(
     `UPDATE platform_auth
-     SET run_device_id = COALESCE(run_device_id, $3),
-         lease_device_id = $3,
+     SET lease_device_id = $3,
          lease_expires_at = NOW() + ($4 || ' minutes')::interval
      WHERE id = $1 AND user_id = $2::text
-       AND (run_device_id IS NULL OR run_device_id = $3)
+       AND run_device_id = $3 AND growth_agent_id = $5
        AND (lease_device_id IS NULL OR lease_device_id = $3 OR lease_expires_at < NOW())
      RETURNING id`,
-    [accountId, String(userId), machineId, ACCOUNT_LEASE_MINUTES],
+    [accountId, String(userId), machineId, ACCOUNT_LEASE_MINUTES, device.agent_id],
   );
   return claim.rowCount > 0;
 }
@@ -295,23 +386,46 @@ export async function listGrowthAgents(userId: number) {
     `SELECT a.*,
             (SELECT COUNT(*)::int FROM platform_auth pa
               WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth') AS account_count,
-            (SELECT COUNT(*)::int FROM growth_lead l WHERE l.agent_id = a.id AND l.user_id = a.user_id) AS lead_count
+            (SELECT COUNT(*)::int FROM platform_auth pa
+              WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth' AND pa.platform = 'dy') AS dy_count,
+            (SELECT COUNT(*)::int FROM platform_auth pa
+              WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth' AND pa.platform = 'xhs') AS xhs_count,
+            (SELECT COUNT(*)::int FROM growth_lead l WHERE l.agent_id = a.id AND l.user_id = a.user_id) AS lead_count,
+            d.id AS device_id, d.machine_id AS device_machine_id, d.device_name,
+            d.dy_limit, d.xhs_limit, d.last_heartbeat_at, d.status AS device_status
      FROM growth_agent a
+     LEFT JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
      WHERE a.user_id = $1
      ORDER BY a.created_at ASC`,
     [userId],
   );
   const accounts = await query(
-    `SELECT id, account_name, avatar_url, health_status, growth_agent_id
+    `SELECT id, account_name, avatar_url, health_status, growth_agent_id, platform, run_device_id
      FROM platform_auth
      WHERE platform IN ('dy', 'xhs') AND platform_type = 'growth' AND user_id = $1::text
      ORDER BY created_at DESC`,
     [String(userId)],
   );
-  return agents.rows.map((agent: any) => ({
-    ...agent,
-    accounts: accounts.rows.filter((a: any) => a.growth_agent_id === agent.id),
-  }));
+  const now = Date.now();
+  return agents.rows.map((agent: any) => {
+    const last = agent.last_heartbeat_at ? new Date(agent.last_heartbeat_at).getTime() : 0;
+    return {
+      ...agent,
+      device: agent.device_id
+        ? {
+            id: agent.device_id,
+            machine_id: agent.device_machine_id,
+            device_name: agent.device_name,
+            dy_limit: Number(agent.dy_limit ?? 3),
+            xhs_limit: Number(agent.xhs_limit ?? 2),
+            status: agent.device_status,
+            last_heartbeat_at: agent.last_heartbeat_at,
+            online: Boolean(last && now - last < DEVICE_ONLINE_MS),
+          }
+        : null,
+      accounts: accounts.rows.filter((a: any) => a.growth_agent_id === agent.id),
+    };
+  });
 }
 
 export async function createGrowthAgent(
@@ -419,25 +533,78 @@ export async function deleteGrowthAgent(userId: number, agentId: number) {
   }
 }
 
-/** 保存业务员分管账号（全量覆盖该业务员下的账号） */
+/**
+ * 保存业务员分管账号（全量覆盖该业务员下的账号）。
+ * 严格设备模式：账号必须绑定到该业务员负责的设备，账号上限即设备上限。
+ * 取消勾选的账号会同时解除业务员与设备绑定（不再执行任务）。
+ */
 export async function bindAgentAccounts(userId: number, agentId: number, accountIds: number[]) {
   const agent = await query(`SELECT id FROM growth_agent WHERE id = $1 AND user_id = $2`, [agentId, userId]);
   if (!agent.rows[0]) return { error: '业务员不存在' as const };
+
+  const deviceRes = await query(
+    `SELECT * FROM growth_device WHERE user_id = $1 AND agent_id = $2`,
+    [userId, agentId],
+  );
+  const device = deviceRes.rows[0];
+  if (!device) {
+    return { error: '该业务员还没有负责设备，请先在「获客账号 → 运行设备」为设备指定业务员' as const };
+  }
+
   const ids = Array.from(new Set((Array.isArray(accountIds) ? accountIds : []).map(Number).filter(Boolean)));
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (ids.length > 0) {
+      const selectedRes = await client.query(
+        `SELECT id, account_name, platform, run_device_id FROM platform_auth
+         WHERE id = ANY($1::int[]) AND user_id = $2::text
+           AND platform IN ('dy', 'xhs') AND platform_type = 'growth'
+         FOR UPDATE`,
+        [ids, String(userId)],
+      );
+      if (selectedRes.rows.length !== ids.length) {
+        await client.query('ROLLBACK');
+        return { error: '部分账号不存在或不属于获客账号' as const };
+      }
+      const conflict = selectedRes.rows.filter(
+        (a: any) => a.run_device_id && a.run_device_id !== device.machine_id,
+      );
+      if (conflict.length > 0) {
+        await client.query('ROLLBACK');
+        return {
+          error: `账号「${conflict.map((a: any) => a.account_name).join('、')}」正在其他设备上运行，请先在「获客账号」调整设备` as const,
+        };
+      }
+      const dyCount = selectedRes.rows.filter((a: any) => a.platform === 'dy').length;
+      const xhsCount = selectedRes.rows.filter((a: any) => a.platform === 'xhs').length;
+      if (dyCount > Number(device.dy_limit ?? 3)) {
+        await client.query('ROLLBACK');
+        return { error: `该设备抖音账号上限为 ${device.dy_limit ?? 3} 个，当前选择 ${dyCount} 个` as const };
+      }
+      if (xhsCount > Number(device.xhs_limit ?? 2)) {
+        await client.query('ROLLBACK');
+        return { error: `该设备小红书账号上限为 ${device.xhs_limit ?? 2} 个，当前选择 ${xhsCount} 个` as const };
+      }
+    }
+
+    // 取消勾选的账号：解除业务员与设备（不再执行任务）
     await client.query(
-      `UPDATE platform_auth SET growth_agent_id = NULL
-       WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
-      [agentId, String(userId)],
+      `UPDATE platform_auth
+       SET growth_agent_id = NULL, run_device_id = NULL,
+           lease_device_id = NULL, lease_expires_at = NULL
+       WHERE growth_agent_id = $1 AND user_id = $2::text AND platform_type = 'growth'
+         AND NOT (id = ANY($3::int[]))`,
+      [agentId, String(userId), ids],
     );
     if (ids.length > 0) {
       await client.query(
-        `UPDATE platform_auth SET growth_agent_id = $1
-         WHERE id = ANY($2::int[]) AND user_id = $3::text
+        `UPDATE platform_auth
+         SET growth_agent_id = $1, run_device_id = $2,
+             lease_device_id = NULL, lease_expires_at = NULL
+         WHERE id = ANY($3::int[]) AND user_id = $4::text
            AND platform IN ('dy', 'xhs') AND platform_type = 'growth'`,
-        [agentId, ids, String(userId)],
+        [agentId, device.machine_id, ids, String(userId)],
       );
     }
     await client.query('COMMIT');
@@ -467,7 +634,10 @@ export async function getGrowthAgentForAccount(userId: number, accountId: number
   return result.rows[0] || null;
 }
 
-/** Growth 模块独立绑定平台账号（platform_type='growth'，其他模块不可见、不可接入） */
+/**
+ * Growth 模块独立绑定平台账号（platform_type='growth'，其他模块不可见、不可接入）。
+ * 严格设备模式：必须上报本机 machine_id，账号直接归属该设备的业务员，并受设备账号上限约束。
+ */
 export async function createGrowthAccount(
   userId: number,
   input: {
@@ -476,20 +646,55 @@ export async function createGrowthAccount(
     storage_state: any;
     avatar_url?: string;
     expires_at?: string;
+    machine_id?: string;
   },
 ) {
+  let runDeviceId: string | null = null;
+  let agentId: number | null = null;
+  const platformKey = input.platform === 'xhs' ? 'xhs' : 'dy';
+  const machineId = String(input.machine_id || '').slice(0, 128);
+
+  if (machineId) {
+    const devRes = await query(
+      `SELECT * FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active'`,
+      [userId, machineId],
+    );
+    const device = devRes.rows[0];
+    if (!device) return { error: '本机尚未注册设备，请先启动浏览器闭环 Worker 再绑定账号' as const };
+    if (!device.agent_id) {
+      return { error: '本机设备还未绑定业务员，请先到「获客账号 → 运行设备」为该设备指定业务员' as const };
+    }
+    const countRes = await query(
+      `SELECT COUNT(*)::int AS count FROM platform_auth
+       WHERE user_id = $1::text AND platform_type = 'growth'
+         AND run_device_id = $2 AND platform = $3`,
+      [String(userId), machineId, platformKey],
+    );
+    const limit = platformKey === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
+    if (Number(countRes.rows[0]?.count || 0) >= limit) {
+      const label = platformKey === 'xhs' ? '小红书' : '抖音';
+      return { error: `本机${label}账号已达上限（${limit} 个），请调整设备上限或换一台电脑` as const };
+    }
+    runDeviceId = machineId;
+    agentId = Number(device.agent_id);
+  }
+
   const result = await query(
     `INSERT INTO platform_auth
-       (user_id, platform, account_name, storage_state, avatar_url, expires_at, platform_type, status)
-     VALUES ($1::text, $2, $3, $4, $5, $6, 'growth', 'active')
-     RETURNING id, platform, platform_type, account_name, avatar_url, status, health_status, created_at`,
+       (user_id, platform, account_name, storage_state, avatar_url, expires_at, platform_type, status,
+        run_device_id, growth_agent_id)
+     VALUES ($1::text, $2, $3, $4, $5, $6, 'growth', 'active', $7, $8)
+     RETURNING id, platform, platform_type, account_name, avatar_url, status, health_status,
+               run_device_id, growth_agent_id, created_at`,
     [
       String(userId),
-      input.platform || 'dy',
-      input.account_name || '抖音账号',
+      platformKey,
+      input.account_name || (platformKey === 'xhs' ? '小红书账号' : '抖音账号'),
       typeof input.storage_state === 'string' ? input.storage_state : JSON.stringify(input.storage_state),
       input.avatar_url || '',
       input.expires_at || null,
+      runDeviceId,
+      agentId,
     ],
   );
   const account = result.rows[0];
@@ -501,7 +706,7 @@ export async function createGrowthAccount(
       [account.id, userId],
     );
   }
-  return account;
+  return { account };
 }
 
 export async function updateGrowthAccount(
@@ -587,8 +792,9 @@ export async function deleteGrowthAccount(userId: number, accountId: number) {
 
 /**
  * 创建评论监控任务。
- * - 指定 agent_id：该业务员名下所有账号各建一条任务，共享 batch_id
- * - 未指定：沿用单账号逻辑（未传 account_id 时取第一个获客账号）
+ * - 不传 agent_id / account_id：进入任务池（status='pool'），等待派单
+ * - 指定 agent_id：该业务员名下所有抖音账号各建一条任务，共享 batch_id（兼容旧接口）
+ * - 指定 account_id：单账号草稿任务
  */
 export async function createCommentTask(
   userId: number,
@@ -614,6 +820,7 @@ export async function createCommentTask(
 ) {
   let accountIds: number[] = [];
   let agentId: number | null = null;
+  let poolMode = false;
 
   if (input.agent_id) {
     agentId = Number(input.agent_id);
@@ -628,24 +835,21 @@ export async function createCommentTask(
     );
     accountIds = accounts.rows.map((r: any) => Number(r.id));
     if (accountIds.length === 0) return { error: '该业务员名下还没有账号，请先在「业务员智能体」配置分管账号' as const };
+  } else if (input.account_id) {
+    accountIds = [Number(input.account_id)];
   } else {
-    let accountId = input.account_id;
-    if (!accountId) {
-      const accounts = await listGrowthAccounts(userId);
-      accountId = accounts[0]?.id;
-    }
-    if (accountId) accountIds = [Number(accountId)];
+    poolMode = true;
   }
 
-  const batchId = crypto.randomUUID();
+  const batchId = poolMode ? null : crypto.randomUUID();
   const tasks: any[] = [];
-  for (const accountId of accountIds) {
+  const insertTask = async (accountId: number | null) => {
     const result = await query(
       `INSERT INTO growth_comment_task
          (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
           scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
           ai_profile, account_id, agent_id, batch_id, max_comments, auto_dm, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'draft')
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
        RETURNING *`,
       [
         userId,
@@ -667,9 +871,16 @@ export async function createCommentTask(
         batchId,
         Math.max(1, Math.min(2000, Number(input.max_comments) || 300)),
         input.auto_dm !== false,
+        poolMode ? 'pool' : 'draft',
       ],
     );
     tasks.push(result.rows[0]);
+  };
+
+  if (poolMode) {
+    await insertTask(null);
+  } else {
+    for (const accountId of accountIds) await insertTask(accountId);
   }
   return { batch_id: batchId, tasks };
 }
@@ -736,6 +947,247 @@ export async function cancelCommentTaskBatch(userId: number, batchId: string) {
   return result.rows;
 }
 
+/**
+ * 任务池派单：把池中任务派给业务员并立即开始运行。
+ * - 业务员必须已绑定负责设备
+ * - 默认使用该业务员名下全部抖音账号；accountIds 可指定子集（默认全选可取消）
+ * - 池任务转为第一条账号任务，其余账号复制同样配置，共享新的 batch_id，状态直接置为 pending
+ */
+export async function claimCommentTask(
+  userId: number,
+  taskId: number,
+  agentId: number,
+  accountIds?: number[],
+) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const taskRes = await client.query(
+      `SELECT * FROM growth_comment_task
+       WHERE id = $1 AND user_id = $2 AND status = 'pool'
+       FOR UPDATE`,
+      [taskId, userId],
+    );
+    const task = taskRes.rows[0];
+    if (!task) {
+      await client.query('ROLLBACK');
+      return { error: '任务不存在或已派单' as const };
+    }
+
+    const agentRes = await client.query(
+      `SELECT id, name FROM growth_agent WHERE id = $1 AND user_id = $2`,
+      [agentId, userId],
+    );
+    const agent = agentRes.rows[0];
+    if (!agent) {
+      await client.query('ROLLBACK');
+      return { error: '业务员不存在' as const };
+    }
+
+    const devRes = await client.query(
+      `SELECT * FROM growth_device WHERE user_id = $1 AND agent_id = $2 AND status = 'active'`,
+      [userId, agentId],
+    );
+    const device = devRes.rows[0];
+    if (!device) {
+      await client.query('ROLLBACK');
+      return { error: '该业务员还没有负责设备，请先在「获客账号 → 运行设备」绑定设备' as const };
+    }
+
+    const accountsRes = await client.query(
+      `SELECT id FROM platform_auth
+       WHERE user_id = $1::text AND platform_type = 'growth'
+         AND platform = 'dy' AND growth_agent_id = $2 AND run_device_id = $3
+       ORDER BY created_at ASC`,
+      [String(userId), agentId, device.machine_id],
+    );
+    let ids = accountsRes.rows.map((r: any) => Number(r.id));
+    if (Array.isArray(accountIds) && accountIds.length > 0) {
+      const wanted = new Set(accountIds.map(Number).filter(Boolean));
+      ids = ids.filter((id) => wanted.has(id));
+    }
+    if (ids.length === 0) {
+      await client.query('ROLLBACK');
+      return { error: '该业务员名下没有可执行的抖音账号（需归属该设备）' as const };
+    }
+
+    const batchId = crypto.randomUUID();
+    const [firstAccountId, ...rest] = ids;
+    const updated = await client.query(
+      `UPDATE growth_comment_task
+       SET account_id = $2, agent_id = $3, batch_id = $4,
+           status = 'pending', claimed_at = NOW(), updated_at = NOW(), error_msg = NULL
+       WHERE id = $1
+       RETURNING *`,
+      [taskId, firstAccountId, agentId, batchId],
+    );
+    const tasks: any[] = [updated.rows[0]];
+    for (const accountId of rest) {
+      const inserted = await client.query(
+        `INSERT INTO growth_comment_task
+           (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
+            scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
+            ai_profile, account_id, agent_id, batch_id, max_comments, auto_dm, status, claimed_at)
+         SELECT user_id, name, target_type, target_url, keyword, keywords, benchmarks,
+                scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
+                ai_profile, $2, $3, $4, max_comments, auto_dm, 'pending', NOW()
+         FROM growth_comment_task WHERE id = $1
+         RETURNING *`,
+        [taskId, accountId, agentId, batchId],
+      );
+      tasks.push(inserted.rows[0]);
+    }
+    await client.query('COMMIT');
+    return { batch_id: batchId, tasks };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** 删除任务池中尚未派单的任务 */
+export async function deletePoolCommentTask(userId: number, taskId: number) {
+  const result = await query(
+    `DELETE FROM growth_comment_task WHERE id = $1 AND user_id = $2 AND status = 'pool'`,
+    [taskId, userId],
+  );
+  return (result.rowCount || 0) > 0;
+}
+
+/* ---------------- 运行看板 ---------------- */
+
+/** 所有业务员的设备、账号、任务与今日产出汇总（所有设备看到同一份数据） */
+export async function getGrowthOverview(userId: number) {
+  const [agentRows, accountRows, taskRows, doneRows, poolRes, commentRows, leadRows, dmRows] =
+    await Promise.all([
+      query(
+        `SELECT a.id, a.name, a.role, a.status,
+                d.id AS device_id, d.machine_id, d.device_name,
+                d.dy_limit, d.xhs_limit, d.last_heartbeat_at, d.status AS device_status
+         FROM growth_agent a
+         LEFT JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
+         WHERE a.user_id = $1
+         ORDER BY a.created_at ASC`,
+        [userId],
+      ),
+      query(
+        `SELECT growth_agent_id AS agent_id, platform, COUNT(*)::int AS count
+         FROM platform_auth
+         WHERE user_id = $1::text AND platform_type = 'growth' AND growth_agent_id IS NOT NULL
+         GROUP BY growth_agent_id, platform`,
+        [String(userId)],
+      ),
+      query(
+        `SELECT agent_id, status, COUNT(*)::int AS count
+         FROM growth_comment_task
+         WHERE user_id = $1 AND agent_id IS NOT NULL AND status IN ('pending', 'running')
+         GROUP BY agent_id, status`,
+        [userId],
+      ),
+      query(
+        `SELECT agent_id, COUNT(*)::int AS count
+         FROM growth_comment_task
+         WHERE user_id = $1 AND agent_id IS NOT NULL AND status = 'done' AND updated_at::date = CURRENT_DATE
+         GROUP BY agent_id`,
+        [userId],
+      ),
+      query(
+        `SELECT COUNT(*)::int AS count FROM growth_comment_task WHERE user_id = $1 AND status = 'pool'`,
+        [userId],
+      ),
+      query(
+        `SELECT pa.growth_agent_id AS agent_id, COUNT(*)::int AS count
+         FROM growth_comment c
+         JOIN platform_auth pa ON pa.id = c.account_id
+         WHERE c.user_id = $1 AND c.created_at::date = CURRENT_DATE
+         GROUP BY pa.growth_agent_id`,
+        [userId],
+      ),
+      query(
+        `SELECT COALESCE(l.agent_id, pa.growth_agent_id) AS agent_id, COUNT(*)::int AS count
+         FROM growth_lead l
+         LEFT JOIN platform_auth pa ON pa.id = l.account_id
+         WHERE l.user_id = $1 AND l.created_at::date = CURRENT_DATE
+         GROUP BY COALESCE(l.agent_id, pa.growth_agent_id)`,
+        [userId],
+      ),
+      query(
+        `SELECT agent_id, COUNT(*)::int AS count
+         FROM growth_dm_task
+         WHERE user_id = $1 AND status = 'sent' AND sent_at::date = CURRENT_DATE AND agent_id IS NOT NULL
+         GROUP BY agent_id`,
+        [userId],
+      ),
+    ]);
+
+  const pickCount = (rows: any[], agentId: number, key = 'count') =>
+    Number(rows.find((r: any) => Number(r.agent_id) === Number(agentId))?.[key] || 0);
+
+  const now = Date.now();
+  const agents = agentRows.rows.map((a: any) => {
+    const last = a.last_heartbeat_at ? new Date(a.last_heartbeat_at).getTime() : 0;
+    return {
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      status: a.status,
+      device: a.device_id
+        ? {
+            id: a.device_id,
+            machine_id: a.machine_id,
+            device_name: a.device_name,
+            dy_limit: Number(a.dy_limit ?? 3),
+            xhs_limit: Number(a.xhs_limit ?? 2),
+            status: a.device_status,
+            last_heartbeat_at: a.last_heartbeat_at,
+            online: Boolean(last && now - last < DEVICE_ONLINE_MS),
+          }
+        : null,
+      dy_count: pickCount(
+        accountRows.rows.filter((r: any) => r.platform === 'dy'),
+        a.id,
+      ),
+      xhs_count: pickCount(
+        accountRows.rows.filter((r: any) => r.platform === 'xhs'),
+        a.id,
+      ),
+      pending_tasks: pickCount(
+        taskRows.rows.filter((r: any) => r.status === 'pending'),
+        a.id,
+      ),
+      running_tasks: pickCount(
+        taskRows.rows.filter((r: any) => r.status === 'running'),
+        a.id,
+      ),
+      done_today: pickCount(doneRows.rows, a.id),
+      comments_today: pickCount(commentRows.rows, a.id),
+      leads_today: pickCount(leadRows.rows, a.id),
+      dm_sent_today: pickCount(dmRows.rows, a.id),
+    };
+  });
+
+  const sum = (key: string) => agents.reduce((acc, a: any) => acc + Number(a[key] || 0), 0);
+  return {
+    pool_count: Number(poolRes.rows[0]?.count || 0),
+    agents,
+    totals: {
+      agents: agents.length,
+      devices_online: agents.filter((a: any) => a.device?.online).length,
+      devices: agents.filter((a: any) => a.device).length,
+      dy_accounts: sum('dy_count'),
+      xhs_accounts: sum('xhs_count'),
+      pending_tasks: sum('pending_tasks'),
+      running_tasks: sum('running_tasks'),
+      done_today: sum('done_today'),
+      comments_today: sum('comments_today'),
+      leads_today: sum('leads_today'),
+      dm_sent_today: sum('dm_sent_today'),
+    },
+  };
+}
+
 /** 桌面端领取采集任务（含账号登录态与代理） */
 export async function dequeueCommentTask(userId: number, machineId = '') {
   if (machineId) await ensureGrowthDevice(userId, machineId);
@@ -748,15 +1200,19 @@ export async function dequeueCommentTask(userId: number, machineId = '') {
        SET status = 'failed', error_msg = COALESCE(error_msg, '执行超时，已自动回收'), updated_at = NOW()
        WHERE status = 'running' AND updated_at < NOW() - INTERVAL '20 minutes'`,
     );
+    let deviceAgentId = 0;
     if (machineId) {
       const dev = await client.query(
-        `SELECT id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        `SELECT id, agent_id FROM growth_device
+         WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
         [userId, machineId],
       );
-      if (!dev.rows[0]) {
+      if (!dev.rows[0]?.agent_id) {
+        // 设备未绑定业务员：不领取任何任务
         await client.query('ROLLBACK');
         return null;
       }
+      deviceAgentId = Number(dev.rows[0].agent_id);
     }
     const candidate = await client.query(
       `SELECT t.id, t.account_id, pa.platform
@@ -764,19 +1220,16 @@ export async function dequeueCommentTask(userId: number, machineId = '') {
        JOIN platform_auth pa ON pa.id = t.account_id
        WHERE t.status = 'pending' AND t.user_id = $1
          AND pa.platform_type = 'growth'
-         AND ($2 = '' OR pa.run_device_id = $2 OR (
-           pa.run_device_id IS NULL AND
-           (SELECT COUNT(*) FROM platform_auth x
-            WHERE x.user_id = $1::text AND x.platform_type = 'growth'
-              AND x.run_device_id = $2 AND x.platform = pa.platform) <
-           (SELECT CASE WHEN pa.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
-            FROM growth_device WHERE user_id = $1 AND machine_id = $2)
+         AND ($2 = '' OR (
+           pa.run_device_id = $2
+           AND pa.growth_agent_id = $3
+           AND (t.agent_id = $3 OR t.agent_id IS NULL)
          ))
          AND ($2 = '' OR pa.lease_device_id IS NULL OR pa.lease_device_id = $2 OR pa.lease_expires_at < NOW())
        ORDER BY t.created_at ASC
        LIMIT 1
        FOR UPDATE OF t SKIP LOCKED`,
-      [userId, machineId],
+      [userId, machineId, deviceAgentId],
     );
     const cand = candidate.rows[0];
     if (!cand) {
@@ -785,7 +1238,7 @@ export async function dequeueCommentTask(userId: number, machineId = '') {
     }
     if (
       cand.account_id &&
-      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId, String(cand.platform || 'dy')))
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId))
     ) {
       await client.query('ROLLBACK');
       return null;
@@ -1139,15 +1592,18 @@ export async function dequeueDmTask(userId: number, machineId = '') {
        SET status = 'failed', error_msg = COALESCE(error_msg, '执行超时，已自动回收'), updated_at = NOW()
        WHERE status = 'sending' AND updated_at < NOW() - INTERVAL '10 minutes'`,
     );
+    let deviceAgentId = 0;
     if (machineId) {
       const dev = await client.query(
-        `SELECT id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        `SELECT id, agent_id FROM growth_device
+         WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
         [userId, machineId],
       );
-      if (!dev.rows[0]) {
+      if (!dev.rows[0]?.agent_id) {
         await client.query('ROLLBACK');
         return null;
       }
+      deviceAgentId = Number(dev.rows[0].agent_id);
     }
     const candidate = await client.query(
       `SELECT d.id, d.account_id, a.platform
@@ -1162,19 +1618,16 @@ export async function dequeueDmTask(userId: number, machineId = '') {
            WHERE s.user_id = $1 AND s.account_id = d.account_id
              AND s.status = 'sent' AND s.sent_at::date = CURRENT_DATE
          ) < ${DM_DAILY_CAP}
-         AND ($2 = '' OR a.run_device_id = $2 OR (
-           a.run_device_id IS NULL AND
-           (SELECT COUNT(*) FROM platform_auth x
-            WHERE x.user_id = $1::text AND x.platform_type = 'growth'
-              AND x.run_device_id = $2 AND x.platform = a.platform) <
-           (SELECT CASE WHEN a.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
-            FROM growth_device WHERE user_id = $1 AND machine_id = $2)
+         AND ($2 = '' OR (
+           a.run_device_id = $2
+           AND a.growth_agent_id = $3
+           AND (d.agent_id = $3 OR d.agent_id IS NULL)
          ))
          AND ($2 = '' OR a.lease_device_id IS NULL OR a.lease_device_id = $2 OR a.lease_expires_at < NOW())
        ORDER BY d.created_at ASC
        LIMIT 1
        FOR UPDATE OF d SKIP LOCKED`,
-      [userId, machineId],
+      [userId, machineId, deviceAgentId],
     );
     const cand = candidate.rows[0];
     if (!cand) {
@@ -1182,7 +1635,7 @@ export async function dequeueDmTask(userId: number, machineId = '') {
       return null;
     }
     if (
-      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId, String(cand.platform || 'dy')))
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId))
     ) {
       await client.query('ROLLBACK');
       return null;
@@ -1485,15 +1938,18 @@ export async function dequeueWatchAccount(userId: number, machineId = '') {
        SET status = 'idle', updated_at = NOW()
        WHERE status = 'running' AND updated_at < NOW() - INTERVAL '15 minutes'`,
     );
+    let deviceAgentId = 0;
     if (machineId) {
       const dev = await client.query(
-        `SELECT id FROM growth_device WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        `SELECT id, agent_id FROM growth_device
+         WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
         [userId, machineId],
       );
-      if (!dev.rows[0]) {
+      if (!dev.rows[0]?.agent_id) {
         await client.query('ROLLBACK');
         return null;
       }
+      deviceAgentId = Number(dev.rows[0].agent_id);
     }
     const candidate = await client.query(
       `SELECT w.account_id, pa.platform
@@ -1510,19 +1966,12 @@ export async function dequeueWatchAccount(userId: number, machineId = '') {
            SELECT 1 FROM growth_dm_task d
            WHERE d.account_id = w.account_id AND d.status = 'sent'
          )
-         AND ($2 = '' OR pa.run_device_id = $2 OR (
-           pa.run_device_id IS NULL AND
-           (SELECT COUNT(*) FROM platform_auth x
-            WHERE x.user_id = $1::text AND x.platform_type = 'growth'
-              AND x.run_device_id = $2 AND x.platform = pa.platform) <
-           (SELECT CASE WHEN pa.platform = 'xhs' THEN xhs_limit ELSE dy_limit END
-            FROM growth_device WHERE user_id = $1 AND machine_id = $2)
-         ))
+         AND ($2 = '' OR (pa.run_device_id = $2 AND pa.growth_agent_id = $3))
          AND ($2 = '' OR pa.lease_device_id IS NULL OR pa.lease_device_id = $2 OR pa.lease_expires_at < NOW())
        ORDER BY w.last_check_at NULLS FIRST
        LIMIT 1
        FOR UPDATE OF w SKIP LOCKED`,
-      [userId, machineId],
+      [userId, machineId, deviceAgentId],
     );
     const cand = candidate.rows[0];
     if (!cand) {
@@ -1530,7 +1979,7 @@ export async function dequeueWatchAccount(userId: number, machineId = '') {
       return null;
     }
     if (
-      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId, String(cand.platform || 'dy')))
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId))
     ) {
       await client.query('ROLLBACK');
       return null;

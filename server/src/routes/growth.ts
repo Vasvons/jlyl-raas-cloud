@@ -41,6 +41,9 @@ import {
   getGrowthAgentForAccount,
   runCommentTaskBatch,
   cancelCommentTaskBatch,
+  claimCommentTask,
+  deletePoolCommentTask,
+  getGrowthOverview,
   ensureGrowthDevice,
   listGrowthDevices,
   updateGrowthDevice,
@@ -82,17 +85,19 @@ router.get('/accounts', async (req, res) => {
 
 router.post('/accounts', async (req, res) => {
   try {
-    const { account_name, storage_state, avatar_url, expires_at, platform } = req.body || {};
+    const { account_name, storage_state, avatar_url, expires_at, platform, machine_id } = req.body || {};
     if (!storage_state) return fail(res, '缺少登录态 storage_state');
     const platformKey = platform === 'xhs' ? 'xhs' : 'dy';
-    const account = await createGrowthAccount(getUserId(req), {
+    const result = await createGrowthAccount(getUserId(req), {
       platform: platformKey,
       account_name: account_name || (platformKey === 'xhs' ? '小红书账号' : '抖音账号'),
       storage_state,
       avatar_url,
       expires_at,
+      machine_id: machine_id ? String(machine_id).slice(0, 128) : undefined,
     });
-    res.json({ code: 200, data: account });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result.account });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -154,9 +159,9 @@ router.post('/devices/heartbeat', async (req, res) => {
 
 router.put('/devices/:id', async (req, res) => {
   try {
-    const device = await updateGrowthDevice(getUserId(req), Number(req.params.id), req.body || {});
-    if (!device) return fail(res, '设备不存在', 404);
-    res.json({ code: 200, data: device });
+    const result = await updateGrowthDevice(getUserId(req), Number(req.params.id), req.body || {});
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result.device });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -462,6 +467,45 @@ router.post('/comment-tasks/:id/cancel', async (req, res) => {
     const task = await cancelCommentTask(getUserId(req), Number(req.params.id));
     if (!task) return fail(res, '任务不存在或当前状态不可取消');
     res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/** 任务池派单：指定业务员（默认全部账号，可传 account_ids 取消部分账号） */
+router.post('/comment-tasks/:id/claim', async (req, res) => {
+  try {
+    const { agent_id, account_ids } = req.body || {};
+    if (!agent_id) return fail(res, '请选择业务员');
+    const result = await claimCommentTask(
+      getUserId(req),
+      Number(req.params.id),
+      Number(agent_id),
+      Array.isArray(account_ids) ? account_ids.map(Number).filter(Boolean) : undefined,
+    );
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/** 删除任务池中尚未派单的任务 */
+router.delete('/comment-tasks/:id', async (req, res) => {
+  try {
+    const ok = await deletePoolCommentTask(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '任务不存在或已派单，无法删除');
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 运行看板 ---------------- */
+
+router.get('/overview', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await getGrowthOverview(getUserId(req)) });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
