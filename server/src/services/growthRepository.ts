@@ -302,7 +302,7 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
   );
   const device = devRes.rows[0];
   if (!device) return { error: '设备不存在或已停用，请先在该电脑启动一次浏览器 Worker 完成注册' as const };
-  if (!device.agent_id) return { error: '该设备还未绑定业务员，请先在「获客账号 → 运行设备」为设备指定业务员' as const };
+  if (!device.agent_id) return { error: '该设备还未绑定业务员，请先在「业务员与设备」为设备指定业务员' as const };
 
   if (
     acc.lease_device_id &&
@@ -548,7 +548,7 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
   );
   const device = deviceRes.rows[0];
   if (!device) {
-    return { error: '该业务员还没有负责设备，请先在「获客账号 → 运行设备」为设备指定业务员' as const };
+    return { error: '该业务员还没有负责设备，请先在「业务员与设备」绑定设备' as const };
   }
 
   const ids = Array.from(new Set((Array.isArray(accountIds) ? accountIds : []).map(Number).filter(Boolean)));
@@ -662,7 +662,7 @@ export async function createGrowthAccount(
     const device = devRes.rows[0];
     if (!device) return { error: '本机尚未注册设备，请先启动浏览器闭环 Worker 再绑定账号' as const };
     if (!device.agent_id) {
-      return { error: '本机设备还未绑定业务员，请先到「获客账号 → 运行设备」为该设备指定业务员' as const };
+      return { error: '本机设备还未绑定业务员，请先到「业务员与设备」为该设备指定业务员' as const };
     }
     const countRes = await query(
       `SELECT COUNT(*)::int AS count FROM platform_auth
@@ -991,7 +991,7 @@ export async function claimCommentTask(
     const device = devRes.rows[0];
     if (!device) {
       await client.query('ROLLBACK');
-      return { error: '该业务员还没有负责设备，请先在「获客账号 → 运行设备」绑定设备' as const };
+      return { error: '该业务员还没有负责设备，请先在「业务员与设备」绑定设备' as const };
     }
 
     const accountsRes = await client.query(
