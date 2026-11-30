@@ -4,6 +4,7 @@
  * 所有接口均需登录；桌面端 Growth Worker 通过本地代理（/jlyl/growth/worker/*）调用。
  */
 import { Router, Request, Response } from 'express';
+import express from 'express';
 import { authMiddleware } from '../auth';
 import {
   listGrowthAccounts,
@@ -74,6 +75,29 @@ import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
 import { decrypt } from '../utils/crypto';
 import {
+  getWecomConfigRow,
+  getWecomConfigPublic,
+  saveWecomConfig,
+  testWecomConnection,
+  syncWecomCustomers,
+  listWecomCustomers,
+  getWecomCustomerDetail,
+  listWecomTags,
+  listWelcomeRules,
+  saveWelcomeRule,
+  deleteWelcomeRule,
+  listGroupTasks,
+  createGroupTask,
+  sendGroupTask,
+  listMomentTasks,
+  createMomentTask,
+  refreshMomentTask,
+  getWecomOverview,
+  wecomSignature,
+  decryptWecomMessage,
+  handleWecomCallback,
+} from '../services/growthWecom';
+import {
   listBlacklist,
   addBlacklist,
   deleteBlacklist,
@@ -96,6 +120,74 @@ import {
 } from '../services/growthAdvanced';
 
 const router = Router();
+
+/* ---------------- 企业微信回调（无登录态，靠 Token 签名校验） ---------------- */
+
+function xmlTag(xml: string, tag: string): string {
+  const m = String(xml || '').match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
+  if (!m) return '';
+  return m[1].replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim();
+}
+
+function wecomAesKey(row: any): string {
+  if (!row?.aes_key_encrypted) return '';
+  try {
+    return decrypt(row.aes_key_encrypted);
+  } catch {
+    return '';
+  }
+}
+
+router.get('/wecom/callback/:uid', async (req, res) => {
+  try {
+    const uid = Number(req.params.uid);
+    const cfg = await getWecomConfigRow(uid);
+    const token = String(cfg?.token || '');
+    const aesKey = wecomAesKey(cfg);
+    if (!cfg || !token || !aesKey) return res.status(404).send('wecom config not ready');
+    const msgSignature = String(req.query.msg_signature || '');
+    const timestamp = String(req.query.timestamp || '');
+    const nonce = String(req.query.nonce || '');
+    const echostr = String(req.query.echostr || '');
+    if (!msgSignature || !timestamp || !nonce || !echostr) return res.status(400).send('missing params');
+    if (wecomSignature(token, timestamp, nonce, echostr) !== msgSignature) {
+      return res.status(401).send('invalid signature');
+    }
+    res.type('text/plain').send(decryptWecomMessage(aesKey, echostr));
+  } catch (err: any) {
+    res.status(500).send(err.message || 'callback verify failed');
+  }
+});
+
+router.post(
+  '/wecom/callback/:uid',
+  express.text({ type: ['text/xml', 'application/xml', '*/xml'] }),
+  async (req, res) => {
+    try {
+      const uid = Number(req.params.uid);
+      const cfg = await getWecomConfigRow(uid);
+      const token = String(cfg?.token || '');
+      const aesKey = wecomAesKey(cfg);
+      if (!cfg || !token || !aesKey) return res.status(404).send('wecom config not ready');
+      const msgSignature = String(req.query.msg_signature || '');
+      const timestamp = String(req.query.timestamp || '');
+      const nonce = String(req.query.nonce || '');
+      const rawXml = typeof req.body === 'string' ? req.body : '';
+      const encrypted = xmlTag(rawXml, 'Encrypt');
+      if (!encrypted) return res.status(400).send('missing encrypt');
+      if (wecomSignature(token, timestamp, nonce, encrypted) !== msgSignature) {
+        return res.status(401).send('invalid signature');
+      }
+      const plain = decryptWecomMessage(aesKey, encrypted);
+      await handleWecomCallback(uid, plain);
+      res.type('text/plain').send('success');
+    } catch (err: any) {
+      // 回调必须快速返回，失败也返回 200 避免企微重试风暴
+      res.type('text/plain').send('success');
+    }
+  },
+);
+
 router.use(authMiddleware);
 
 function getUserId(req: Request): number {
@@ -1392,6 +1484,206 @@ router.post('/titles/suggest', async (req, res) => {
       platform: body.platform ? String(body.platform) : undefined,
       count: body.count ? Number(body.count) : undefined,
     });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 企业微信接入 ---------------- */
+
+function buildWecomCallbackUrl(req: Request, uid: number): string {
+  const envBase = process.env.PUBLIC_BASE_URL || process.env.CLOUD_PUBLIC_URL || '';
+  const base = envBase
+    ? envBase.replace(/\/+$/, '')
+    : `${String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0]}://${
+        req.headers['x-forwarded-host'] || req.get('host') || ''
+      }`;
+  return `${base}/api/growth/wecom/callback/${uid}`;
+}
+
+router.get('/wecom/config', async (req, res) => {
+  try {
+    const uid = getUserId(req);
+    const config = await getWecomConfigPublic(uid);
+    res.json({ code: 200, data: { ...config, callback_url: buildWecomCallbackUrl(req, uid) } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/wecom/config', async (req, res) => {
+  try {
+    const uid = getUserId(req);
+    const result = await saveWecomConfig(uid, req.body || {});
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({
+      code: 200,
+      data: { ...result.config, callback_url: buildWecomCallbackUrl(req, uid) },
+    });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/test', async (req, res) => {
+  try {
+    const data = await testWecomConnection(getUserId(req), req.body || {});
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/overview', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await getWecomOverview(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/sync', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await syncWecomCustomers(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/customers', async (req, res) => {
+  try {
+    const list = await listWecomCustomers(getUserId(req), {
+      keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/customers/:externalUserid', async (req, res) => {
+  try {
+    const data = await getWecomCustomerDetail(getUserId(req), String(req.params.externalUserid));
+    if (!data) return fail(res, '客户不存在，请先同步客户', 404);
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/tags', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listWecomTags(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/welcome-rules', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listWelcomeRules(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/welcome-rules', async (req, res) => {
+  try {
+    const result = await saveWelcomeRule(getUserId(req), req.body || {});
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result.rule });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/wecom/welcome-rules/:id', async (req, res) => {
+  try {
+    const result = await saveWelcomeRule(getUserId(req), {
+      ...(req.body || {}),
+      id: Number(req.params.id),
+    });
+    if ('error' in result) return fail(res, String(result.error), 404);
+    res.json({ code: 200, data: result.rule });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/wecom/welcome-rules/:id', async (req, res) => {
+  try {
+    const ok = await deleteWelcomeRule(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '欢迎语规则不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/group-tasks', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGroupTasks(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/group-tasks', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await createGroupTask(getUserId(req), {
+      name: body.name,
+      content: body.content,
+      tag_filter: Array.isArray(body.tag_filter) ? body.tag_filter : [],
+      send_now: Boolean(body.send_now),
+    });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/group-tasks/:id/send', async (req, res) => {
+  try {
+    const result = await sendGroupTask(getUserId(req), Number(req.params.id));
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/wecom/moment-tasks', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listMomentTasks(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/moment-tasks', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await createMomentTask(getUserId(req), {
+      name: body.name,
+      content: body.content,
+      tag_filter: Array.isArray(body.tag_filter) ? body.tag_filter : [],
+      tag_ids: Array.isArray(body.tag_ids) ? body.tag_ids : [],
+    });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/wecom/moment-tasks/:id/refresh', async (req, res) => {
+  try {
+    const result = await refreshMomentTask(getUserId(req), Number(req.params.id));
     if ('error' in result) return fail(res, String(result.error));
     res.json({ code: 200, data: result });
   } catch (err: any) {

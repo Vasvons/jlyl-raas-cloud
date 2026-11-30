@@ -4404,6 +4404,9 @@ export async function migrate() {
       )
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_customer_user ON growth_wecom_customer(user_id, last_msg_at DESC)`);
+    // v1.11 企微客户：原始标签 ID（朋友圈可见范围 / 群发筛选需要）
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS tag_ids JSONB DEFAULT '[]'::jsonb`);
+    await client.query(`ALTER TABLE growth_wecom_config ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMP`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS growth_wecom_message (
         id BIGSERIAL PRIMARY KEY,
@@ -4445,6 +4448,40 @@ export async function migrate() {
         updated_at TIMESTAMP DEFAULT NOW()
       )
     `);
+    // v1.11 企业群发：官方 msgid / 失败列表 / 提交时间
+    await client.query(`ALTER TABLE growth_wecom_group_task ADD COLUMN IF NOT EXISTS msgid VARCHAR(128)`);
+    await client.query(`ALTER TABLE growth_wecom_group_task ADD COLUMN IF NOT EXISTS fail_list JSONB DEFAULT '[]'::jsonb`);
+    await client.query(`ALTER TABLE growth_wecom_group_task ADD COLUMN IF NOT EXISTS sent_at TIMESTAMP`);
+    // v1.11 客户朋友圈任务（add_moment_task 官方接口）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_moment_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        content TEXT NOT NULL,
+        tag_filter JSONB DEFAULT '[]'::jsonb,
+        tag_ids JSONB DEFAULT '[]'::jsonb,
+        jobid VARCHAR(128),
+        status VARCHAR(16) DEFAULT 'pending',
+        sent_count INTEGER DEFAULT 0,
+        error_msg TEXT,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    // v1.11 企微外发合规计数：群发对同一客户每自然月最多 4 条、每天最多 1 条
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_send_log (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        external_userid VARCHAR(64) NOT NULL,
+        kind VARCHAR(16) NOT NULL,
+        task_id INTEGER,
+        sent_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_send_log ON growth_wecom_send_log(user_id, external_userid, kind, sent_date)`);
 
 
     // 首次升级时把今天的已发私信/已跑采集回填到动作 usage，避免配额被重置后超发
