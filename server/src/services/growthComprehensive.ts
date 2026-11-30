@@ -1,0 +1,649 @@
+/**
+ * v3.0 综合任务：节点图 + 单次/循环/触发节点
+ *
+ * 真实执行：
+ *  - publish：按文章 + 平台调用 createPublishTask 生成真实发布任务
+ *  - comment：调用领取制 claimCommentTask，模板保持可复用
+ *  - exposure：创建真实公域曝光任务
+ *  - wecom_reception：开启对应抖音账号的值守（growth_watch_state）
+ *  - wecom_ops：创建企微朋友圈 / 企业群发待确认任务（不伪造发送）
+ *  - trigger：好友通过 / 线索回信 / 新评论线索 命中后真实更新线索阶段
+ */
+import crypto from 'crypto';
+import { pool, query } from '../db';
+import { createPublishTask } from '../repository';
+import {
+  claimCommentTask,
+  createGrowthExposureTask,
+  updateWatchState,
+} from './growthRepository';
+import { createGroupTask, createMomentTask } from './growthWecom';
+
+export type NodeType = 'single' | 'loop' | 'trigger';
+export type NodeStage = 'publish' | 'comment' | 'exposure' | 'wecom_reception' | 'wecom_ops';
+
+export interface ComprehensiveNodeInput {
+  id?: number;
+  node_key: string;
+  node_type: NodeType;
+  stage: NodeStage;
+  title?: string;
+  config?: any;
+  seq?: number;
+  status?: string;
+  position?: { x: number; y: number };
+}
+
+export interface ComprehensiveSaveInput {
+  name: string;
+  goal?: string;
+  graph?: any;
+  nodes?: ComprehensiveNodeInput[];
+}
+
+const STAGE_SET = new Set(['publish', 'comment', 'exposure', 'wecom_reception', 'wecom_ops']);
+const NODE_TYPE_SET = new Set(['single', 'loop', 'trigger']);
+
+function normalizeNode(input: ComprehensiveNodeInput): ComprehensiveNodeInput {
+  const stage = STAGE_SET.has(String(input.stage)) ? (String(input.stage) as NodeStage) : 'comment';
+  const nodeType = NODE_TYPE_SET.has(String(input.node_type))
+    ? (String(input.node_type) as NodeType)
+    : 'single';
+  return {
+    ...input,
+    node_key: String(input.node_key || crypto.randomUUID()).slice(0, 64),
+    stage,
+    node_type: nodeType,
+    title: String(input.title || '').slice(0, 128),
+    config: input.config && typeof input.config === 'object' ? input.config : {},
+  };
+}
+
+/* ---------------- 任务 CRUD ---------------- */
+
+export async function listComprehensiveTasks(userId: number) {
+  const result = await query(
+    `SELECT t.*,
+            (SELECT COUNT(*)::int FROM growth_comprehensive_node n WHERE n.task_id = t.id) AS node_count,
+            (SELECT COUNT(*)::int FROM growth_comprehensive_node n
+             WHERE n.task_id = t.id AND n.status IN ('pending','running')) AS active_node_count,
+            (SELECT MAX(n.last_run_at) FROM growth_comprehensive_node n WHERE n.task_id = t.id) AS last_run_at
+     FROM growth_comprehensive_task t
+     WHERE t.user_id = $1
+     ORDER BY t.created_at DESC
+     LIMIT 100`,
+    [userId],
+  );
+  return result.rows;
+}
+
+export async function getComprehensiveTask(userId: number, id: number) {
+  const taskRes = await query(
+    `SELECT * FROM growth_comprehensive_task WHERE id = $1 AND user_id = $2`,
+    [id, userId],
+  );
+  const task = taskRes.rows[0];
+  if (!task) return null;
+  const nodesRes = await query(
+    `SELECT * FROM growth_comprehensive_node WHERE task_id = $1 AND user_id = $2 ORDER BY seq ASC, id ASC`,
+    [id, userId],
+  );
+  return { task, nodes: nodesRes.rows };
+}
+
+export async function saveComprehensiveTask(
+  userId: number,
+  id: number | null,
+  input: ComprehensiveSaveInput,
+) {
+  const name = String(input.name || '').trim().slice(0, 128);
+  if (!name) return { error: '请填写综合任务名称' as const };
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    let taskId = Number(id) || 0;
+    if (taskId) {
+      const owned = await client.query(
+        `SELECT id FROM growth_comprehensive_task WHERE id = $1 AND user_id = $2`,
+        [taskId, userId],
+      );
+      if (!owned.rows[0]) {
+        await client.query('ROLLBACK');
+        return { error: '综合任务不存在' as const };
+      }
+      await client.query(
+        `UPDATE growth_comprehensive_task
+         SET name = $3, goal = $4, graph = COALESCE($5::jsonb, graph), updated_at = NOW()
+         WHERE id = $1 AND user_id = $2`,
+        [taskId, userId, name, input.goal || null, input.graph ? JSON.stringify(input.graph) : null],
+      );
+    } else {
+      const inserted = await client.query(
+        `INSERT INTO growth_comprehensive_task (user_id, name, goal, status, graph)
+         VALUES ($1, $2, $3, 'draft', COALESCE($4::jsonb, '{}'::jsonb))
+         RETURNING id`,
+        [userId, name, input.goal || null, input.graph ? JSON.stringify(input.graph) : null],
+      );
+      taskId = Number(inserted.rows[0].id);
+    }
+
+    if (Array.isArray(input.nodes)) {
+      const keepKeys: string[] = [];
+      for (let i = 0; i < input.nodes.length; i += 1) {
+        const node = normalizeNode(input.nodes[i]);
+        keepKeys.push(node.node_key);
+        const seq = Number(node.seq) || i + 1;
+        const existing = await client.query(
+          `SELECT id FROM growth_comprehensive_node WHERE task_id = $1 AND node_key = $2`,
+          [taskId, node.node_key],
+        );
+        if (existing.rows[0]) {
+          await client.query(
+            `UPDATE growth_comprehensive_node
+             SET node_type = $3, stage = $4, title = $5, config = $6::jsonb, seq = $7,
+                 status = COALESCE($8, status), updated_at = NOW()
+             WHERE task_id = $1 AND node_key = $2`,
+            [
+              taskId,
+              node.node_key,
+              node.node_type,
+              node.stage,
+              node.title || null,
+              JSON.stringify(node.config || {}),
+              seq,
+              node.status || null,
+            ],
+          );
+        } else {
+          await client.query(
+            `INSERT INTO growth_comprehensive_node
+               (task_id, user_id, node_key, node_type, stage, title, config, status, seq)
+             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)`,
+            [
+              taskId,
+              userId,
+              node.node_key,
+              node.node_type,
+              node.stage,
+              node.title || null,
+              JSON.stringify(node.config || {}),
+              node.status || 'draft',
+              seq,
+            ],
+          );
+        }
+      }
+      if (keepKeys.length > 0) {
+        await client.query(
+          `DELETE FROM growth_comprehensive_node
+           WHERE task_id = $1 AND NOT (node_key = ANY($2::text[]))`,
+          [taskId, keepKeys],
+        );
+      } else {
+        await client.query(`DELETE FROM growth_comprehensive_node WHERE task_id = $1`, [taskId]);
+      }
+    }
+
+    await client.query('COMMIT');
+    return await getComprehensiveTask(userId, taskId);
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function deleteComprehensiveTask(userId: number, id: number) {
+  const result = await query(
+    `DELETE FROM growth_comprehensive_task WHERE id = $1 AND user_id = $2`,
+    [id, userId],
+  );
+  return (result.rowCount || 0) > 0;
+}
+
+/* ---------------- 时间计算（按上海时区） ---------------- */
+
+function shanghaiParts(from: Date) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const parts: Record<string, string> = {};
+  for (const p of fmt.formatToParts(from)) {
+    if (p.type !== 'literal') parts[p.type] = p.value;
+  }
+  return parts;
+}
+
+function parseTimes(config: any): string[] {
+  const raw = config?.schedule?.times;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((t: any) => String(t).trim())
+    .filter((t: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))
+    .sort();
+}
+
+export function computeNextRun(config: any, from = new Date()): Date {
+  const interval = Math.max(0, Number(config?.schedule?.interval_minutes) || 0);
+  if (interval > 0) return new Date(from.getTime() + interval * 60_000);
+  const times = parseTimes(config);
+  if (times.length === 0) return new Date(from.getTime() + 24 * 3600_000);
+  const rawDays = Array.isArray(config?.schedule?.days) ? config.schedule.days : [];
+  const days = rawDays
+    .map((d: any) => Number(d))
+    .filter((d: number) => Number.isInteger(d) && d >= 1 && d <= 7);
+  const parts = shanghaiParts(from);
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  const day = Number(parts.day);
+  for (let offset = 0; offset < 8; offset += 1) {
+    const base = new Date(Date.UTC(year, month - 1, day + offset));
+    const dow = base.getUTCDay() === 0 ? 7 : base.getUTCDay();
+    if (days.length > 0 && !days.includes(dow)) continue;
+    for (const t of times) {
+      const [h, m] = t.split(':').map(Number);
+      const ts = Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), h, m) - 8 * 3600_000;
+      if (ts > from.getTime() + 30_000) return new Date(ts);
+    }
+  }
+  return new Date(from.getTime() + 24 * 3600_000);
+}
+
+/* ---------------- 节点执行 ---------------- */
+
+export async function setComprehensiveStatus(userId: number, id: number, status: string) {
+  const allowed = ['draft', 'active', 'paused', 'done'];
+  if (!allowed.includes(status)) return { error: '状态不支持' as const };
+  const taskRes = await query(
+    `UPDATE growth_comprehensive_task SET status = $3, updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 RETURNING *`,
+    [id, userId, status],
+  );
+  if (!taskRes.rows[0]) return { error: '综合任务不存在' as const };
+
+  if (status === 'active') {
+    const nodesRes = await query(
+      `SELECT * FROM growth_comprehensive_node WHERE task_id = $1 AND user_id = $2`,
+      [id, userId],
+    );
+    for (const node of nodesRes.rows) {
+      const nextRun = node.node_type === 'loop' ? computeNextRun(node.config || {}) : null;
+      await query(
+        `UPDATE growth_comprehensive_node
+         SET status = CASE WHEN status = 'done' THEN 'done' ELSE 'pending' END,
+             next_run_at = $2, updated_at = NOW()
+         WHERE id = $1`,
+        [node.id, nextRun ? nextRun.toISOString() : null],
+      );
+    }
+  } else if (status === 'paused') {
+    await query(
+      `UPDATE growth_comprehensive_node SET status = 'paused', updated_at = NOW()
+       WHERE task_id = $1 AND user_id = $2 AND status IN ('pending','running')`,
+      [id, userId],
+    );
+  }
+  return await getComprehensiveTask(userId, id);
+}
+
+async function recordRun(
+  userId: number,
+  taskId: number,
+  nodeId: number,
+  action: 'materialize' | 'trigger',
+  status: 'running' | 'success' | 'failed' | 'skipped',
+  detail?: any,
+  errorMsg?: string,
+) {
+  const result = await query(
+    `INSERT INTO growth_comprehensive_run
+       (user_id, task_id, node_id, action, status, detail, error_msg, finished_at)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+     RETURNING id`,
+    [
+      userId,
+      taskId,
+      nodeId,
+      action,
+      status,
+      detail ? JSON.stringify(detail) : null,
+      errorMsg || null,
+      status === 'running' ? null : new Date().toISOString(),
+    ],
+  );
+  return result.rows[0]?.id as number;
+}
+
+async function executeStage(userId: number, node: any) {
+  const config = node.config && typeof node.config === 'object' ? node.config : {};
+  if (node.stage === 'publish') {
+    const articleIds = Array.isArray(config.article_ids)
+      ? config.article_ids.map(Number).filter(Boolean)
+      : [];
+    const platforms = Array.isArray(config.platforms) ? config.platforms.map(String).filter(Boolean) : [];
+    if (articleIds.length === 0) throw new Error('发布节点未选择文章');
+    if (platforms.length === 0) throw new Error('发布节点未选择发布平台');
+    const created: any[] = [];
+    for (const articleId of articleIds) {
+      const res = await createPublishTask({
+        user_id: userId,
+        article_id: articleId,
+        target_platforms: platforms,
+      });
+      created.push({ article_id: articleId, publish_task_id: res.taskId, skipped: res.skipped });
+    }
+    return { publish: created };
+  }
+
+  if (node.stage === 'comment') {
+    const taskId = Number(config.task_id) || 0;
+    const agentId = Number(config.agent_id) || 0;
+    const accountIds = Array.isArray(config.account_ids)
+      ? config.account_ids.map(Number).filter(Boolean)
+      : [];
+    if (!taskId) throw new Error('评论节点未选择评论任务模板');
+    if (!agentId) throw new Error('评论节点未选择执行业务员');
+    if (accountIds.length === 0) throw new Error('评论节点未选择执行账号');
+    const result = await claimCommentTask(userId, taskId, agentId, accountIds);
+    if ('error' in result) throw new Error(String(result.error));
+    return { comment: { task_id: taskId, claim_ids: result.claims.map((c: any) => c.id) } };
+  }
+
+  if (node.stage === 'exposure') {
+    const accountId = Number(config.account_id) || 0;
+    if (!accountId) throw new Error('曝光节点未选择执行账号');
+    const action = String(config.action || 'like');
+    const targetType = String(config.target_type || 'keyword');
+    const result = await createGrowthExposureTask(userId, {
+      name: String(config.name || node.title || '综合任务-公域曝光').slice(0, 128),
+      action,
+      target_type: targetType,
+      account_id: accountId,
+      keyword: config.keyword ? String(config.keyword) : undefined,
+      keywords: Array.isArray(config.keywords) ? config.keywords.map(String) : undefined,
+      benchmarks: Array.isArray(config.benchmarks) ? config.benchmarks.map(String) : undefined,
+      video_urls: Array.isArray(config.video_urls) ? config.video_urls.map(String) : undefined,
+      content: config.content ? String(config.content) : undefined,
+      max_actions: Number(config.max_actions) || 20,
+    });
+    if ('error' in result) throw new Error(String(result.error));
+    return { exposure: { task_id: (result as any).task?.id } };
+  }
+
+  if (node.stage === 'wecom_reception') {
+    const accountIds = Array.isArray(config.account_ids)
+      ? config.account_ids.map(Number).filter(Boolean)
+      : [];
+    if (accountIds.length === 0) throw new Error('微信承接节点未选择值守账号');
+    const interval = Math.max(3, Math.min(180, Number(config.interval_minutes) || 10));
+    const updated: number[] = [];
+    for (const accountId of accountIds) {
+      const state = await updateWatchState(userId, accountId, { enabled: true, interval_minutes: interval });
+      if (!state) throw new Error(`账号 #${accountId} 值守配置不存在`);
+      updated.push(accountId);
+    }
+    if (config.welcome_rule_id) {
+      await query(
+        `UPDATE growth_wecom_welcome_rule SET enabled = TRUE WHERE id = $1 AND user_id = $2`,
+        [Number(config.welcome_rule_id), userId],
+      );
+    }
+    return { wecom_reception: { account_ids: updated, interval_minutes: interval } };
+  }
+
+  if (node.stage === 'wecom_ops') {
+    const kind = String(config.kind || 'moment');
+    const name = String(config.name || node.title || '综合任务-微信日常运营').slice(0, 128);
+    const content = String(config.content || '').trim();
+    if (!content) throw new Error('微信日常运营节点未填写文案');
+    if (kind === 'group') {
+      const result = await createGroupTask(userId, {
+        name,
+        content,
+        tag_filter: Array.isArray(config.tag_filter) ? config.tag_filter.map(String) : [],
+        send_now: Boolean(config.send_now),
+      });
+      if ('error' in result) throw new Error(String(result.error));
+      return { wecom_ops: { kind, task_id: result.task?.id } };
+    }
+    const result = await createMomentTask(userId, {
+      name,
+      content,
+      tag_ids: Array.isArray(config.tag_ids) ? config.tag_ids.map(String) : [],
+      tag_filter: Array.isArray(config.tag_filter) ? config.tag_filter.map(String) : [],
+    });
+    if ('error' in result) throw new Error(String(result.error));
+    return { wecom_ops: { kind, task_id: result.task?.id } };
+  }
+
+  throw new Error(`不支持的节点阶段：${node.stage}`);
+}
+
+export async function runComprehensiveNode(
+  userId: number,
+  taskId: number,
+  nodeId: number,
+  trigger: 'manual' | 'schedule' | 'trigger' = 'manual',
+) {
+  const nodeRes = await query(
+    `SELECT n.* FROM growth_comprehensive_node n
+     JOIN growth_comprehensive_task t ON t.id = n.task_id
+     WHERE n.id = $1 AND n.task_id = $2 AND t.user_id = $3`,
+    [nodeId, taskId, userId],
+  );
+  const node = nodeRes.rows[0];
+  if (!node) return { error: '节点不存在' as const };
+
+  const runId = await recordRun(userId, taskId, nodeId, 'materialize', 'running', { trigger });
+  try {
+    const detail = await executeStage(userId, node);
+    const nextRun = node.node_type === 'loop' ? computeNextRun(node.config || {}) : null;
+    await query(
+      `UPDATE growth_comprehensive_node
+       SET status = $2, last_run_at = NOW(), next_run_at = $3, run_count = run_count + 1,
+           error_msg = NULL, updated_at = NOW()
+       WHERE id = $1`,
+      [nodeId, node.node_type === 'single' ? 'done' : 'pending', nextRun ? nextRun.toISOString() : null],
+    );
+    await query(
+      `UPDATE growth_comprehensive_run
+       SET status = 'success', detail = $2::jsonb, finished_at = NOW()
+       WHERE id = $1`,
+      [runId, JSON.stringify({ trigger, ...detail })],
+    );
+    return { ok: true, detail };
+  } catch (err: any) {
+    const message = err?.message || String(err);
+    const nextRun = node.node_type === 'loop' ? computeNextRun(node.config || {}) : null;
+    await query(
+      `UPDATE growth_comprehensive_node
+       SET status = 'failed', error_msg = $2, last_run_at = NOW(), next_run_at = $3, updated_at = NOW()
+       WHERE id = $1`,
+      [nodeId, message, nextRun ? nextRun.toISOString() : null],
+    );
+    await query(
+      `UPDATE growth_comprehensive_run
+       SET status = 'failed', error_msg = $2, finished_at = NOW()
+       WHERE id = $1`,
+      [runId, message],
+    );
+    return { error: message };
+  }
+}
+
+/* ---------------- 触发节点 ---------------- */
+
+const TRIGGER_QUERIES: Record<string, string> = {
+  friend_passed: `SELECT id, user_name FROM growth_lead
+                  WHERE user_id = $1 AND wecom_friend_status = 'passed'
+                    AND updated_at > COALESCE($2, $3)
+                  ORDER BY updated_at DESC LIMIT 50`,
+  lead_replied: `SELECT id, user_name FROM growth_lead
+                 WHERE user_id = $1 AND last_inbound_at IS NOT NULL
+                   AND last_inbound_at > COALESCE($2, $3)
+                 ORDER BY last_inbound_at DESC LIMIT 50`,
+  new_comment_lead: `SELECT id, user_name FROM growth_lead
+                     WHERE user_id = $1 AND created_at > COALESCE($2, $3)
+                       AND (source_type = 'comment' OR comment_id IS NOT NULL)
+                     ORDER BY created_at DESC LIMIT 50`,
+};
+
+const TRIGGER_LABELS: Record<string, string> = {
+  friend_passed: '客户通过好友',
+  lead_replied: '客户回信',
+  new_comment_lead: '新评论线索',
+};
+
+async function evaluateTriggerNode(userId: number, task: any, node: any) {
+  const condition = String(node.config?.condition || 'friend_passed');
+  const sql = TRIGGER_QUERIES[condition];
+  if (!sql) return { skipped: true, reason: '未知触发条件' };
+  const result = await query(sql, [userId, node.last_run_at, task.created_at]);
+  if (result.rows.length === 0) {
+    const recent = await query(
+      `SELECT 1 FROM growth_comprehensive_run
+       WHERE node_id = $1 AND status = 'skipped' AND created_at > NOW() - INTERVAL '10 minutes'
+       LIMIT 1`,
+      [node.id],
+    );
+    if (!recent.rows[0]) {
+      await recordRun(userId, task.id, node.id, 'trigger', 'skipped', { condition });
+    }
+    return { skipped: true };
+  }
+  const leadIds = result.rows.map((r: any) => Number(r.id));
+  await query(
+    `UPDATE growth_lead
+     SET stage = CASE WHEN stage IN ('converted','invalid','human') THEN stage ELSE 'chatting' END,
+         next_follow_at = CASE WHEN stage IN ('converted','invalid','human') THEN next_follow_at ELSE NOW() END,
+         updated_at = NOW()
+     WHERE user_id = $1 AND id = ANY($2::bigint[])`,
+    [userId, leadIds],
+  );
+  await recordRun(userId, task.id, node.id, 'trigger', 'success', {
+    condition,
+    label: TRIGGER_LABELS[condition],
+    lead_ids: leadIds,
+  });
+  await query(
+    `UPDATE growth_comprehensive_node
+     SET last_run_at = NOW(), run_count = run_count + 1, updated_at = NOW()
+     WHERE id = $1`,
+    [node.id],
+  );
+  return { triggered: leadIds.length };
+}
+
+/* ---------------- 调度 ---------------- */
+
+export async function runDueComprehensiveNodes() {
+  const tasksRes = await query(
+    `SELECT * FROM growth_comprehensive_task WHERE status = 'active' ORDER BY id ASC LIMIT 200`,
+  );
+  for (const task of tasksRes.rows) {
+    const nodesRes = await query(
+      `SELECT * FROM growth_comprehensive_node WHERE task_id = $1 ORDER BY seq ASC`,
+      [task.id],
+    );
+    for (const node of nodesRes.rows) {
+      if (node.node_type === 'trigger') {
+        await evaluateTriggerNode(Number(task.user_id), task, node);
+        continue;
+      }
+      if (node.node_type !== 'loop') continue;
+      if (!['pending', 'failed', 'draft'].includes(node.status)) continue;
+      const due = !node.next_run_at || new Date(node.next_run_at).getTime() <= Date.now();
+      if (!due) continue;
+      await runComprehensiveNode(Number(task.user_id), Number(task.id), Number(node.id), 'schedule');
+    }
+  }
+}
+
+export async function listComprehensiveRuns(userId: number, taskId: number) {
+  const result = await query(
+    `SELECT r.*, n.title AS node_title, n.stage AS node_stage
+     FROM growth_comprehensive_run r
+     LEFT JOIN growth_comprehensive_node n ON n.id = r.node_id
+     WHERE r.user_id = $1 AND r.task_id = $2
+     ORDER BY r.created_at DESC
+     LIMIT 50`,
+    [userId, taskId],
+  );
+  return result.rows;
+}
+
+export async function listComprehensiveOptions(userId: number) {
+  const [agentsRes, accountsRes, taskRes, articleRes, welcomeRes, tagRes] = await Promise.all([
+    query(
+      `SELECT a.id, a.name, a.role, a.status,
+              d.machine_id, d.device_name, d.last_heartbeat_at
+       FROM growth_agent a
+       LEFT JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
+       WHERE a.user_id = $1 ORDER BY a.created_at ASC`,
+      [userId],
+    ),
+    query(
+      `SELECT pa.id, pa.account_name, pa.avatar_url, pa.health_status,
+              pa.growth_agent_id AS agent_id, pa.run_device_id
+       FROM platform_auth pa
+       WHERE pa.user_id = $1::text AND pa.platform_type = 'growth' AND pa.platform = 'dy'
+       ORDER BY pa.created_at ASC`,
+      [String(userId)],
+    ),
+    query(
+      `SELECT t.id, t.name, t.target_type, t.keywords, t.status,
+              (SELECT COUNT(*)::int FROM growth_comment_claim cc
+               WHERE cc.task_id = t.id AND cc.status IN ('claimed','running')) AS active_claim_count
+       FROM growth_comment_task t
+       WHERE t.user_id = $1
+         AND (t.account_id IS NULL OR EXISTS (
+           SELECT 1 FROM growth_comment_claim cc WHERE cc.task_id = t.id
+         ))
+       ORDER BY t.created_at DESC LIMIT 100`,
+      [userId],
+    ),
+    query(
+      `SELECT id, title, target_platform AS platform, status, create_time AS created_at
+       FROM article WHERE user_id = $1 ORDER BY create_time DESC LIMIT 100`,
+      [userId],
+    ),
+    query(
+      `SELECT id, name, enabled, match_type, match_value
+       FROM growth_wecom_welcome_rule WHERE user_id = $1 ORDER BY id ASC`,
+      [userId],
+    ),
+    query(
+      `SELECT id, name, group_name FROM growth_wecom_tag WHERE user_id = $1 ORDER BY id ASC`,
+      [userId],
+    ).catch(() => ({ rows: [] as any[] })),
+  ]);
+  return {
+    agents: agentsRes.rows,
+    accounts: accountsRes.rows,
+    commentTasks: taskRes.rows,
+    articles: articleRes.rows,
+    welcomeRules: welcomeRes.rows,
+    wecomTags: tagRes.rows,
+    platforms: [
+      { value: 'bjh', label: '百家号' },
+      { value: 'csdn', label: 'CSDN' },
+      { value: 'js', label: '简书' },
+      { value: 'zh', label: '知乎' },
+      { value: 'xhs', label: '小红书' },
+      { value: 'qeh', label: '企鹅号' },
+      { value: 'sohu', label: '搜狐号' },
+      { value: 'tt', label: '今日头条' },
+      { value: 'wxgzh', label: '微信公众号' },
+      { value: 'wy', label: '网易号' },
+      { value: 'bili', label: 'B站' },
+      { value: 'dy', label: '抖音' },
+    ],
+  };
+}

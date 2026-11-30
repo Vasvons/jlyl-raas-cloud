@@ -860,6 +860,23 @@ export async function handleWecomCallback(userId: number, xml: string): Promise<
     );
     await logWecomEvent(userId, externalUserid, `客户已添加成员${userid ? `（${userid}）` : ''}${state ? `，渠道标识：${state}` : ''}`);
 
+    // v3.0 线索池：渠道 State 使用 lead_<线索ID>（或 lead-<ID>）时自动关联并标记好友已通过
+    const leadMatch = /^lead[-_](\d+)$/.exec(String(state || ''));
+    if (leadMatch) {
+      const leadId = Number(leadMatch[1]);
+      const bound = await query(
+        `UPDATE growth_lead
+         SET wecom_external_userid = $3, wecom_friend_status = 'passed',
+             wecom_friend_synced_at = NOW(), updated_at = NOW()
+         WHERE user_id = $1 AND id = $2
+         RETURNING id`,
+        [userId, leadId, externalUserid],
+      );
+      if (bound.rows[0]) {
+        await logWecomEvent(userId, externalUserid, `已关联线索 #${leadId}，好友状态：已通过`);
+      }
+    }
+
     if (cfg.enabled && cfg.welcome_enabled && welcomeCode) {
       const rule: any = await matchWelcomeRule(userId, state || undefined);
       if (rule) {
@@ -895,6 +912,12 @@ export async function handleWecomCallback(userId: number, xml: string): Promise<
     await query(
       `UPDATE growth_wecom_customer SET state='deleted', updated_at=NOW()
        WHERE user_id=$1 AND external_userid=$2`,
+      [userId, externalUserid],
+    );
+    await query(
+      `UPDATE growth_lead
+       SET wecom_friend_status='failed', wecom_friend_synced_at=NOW(), updated_at=NOW()
+       WHERE user_id=$1 AND wecom_external_userid=$2`,
       [userId, externalUserid],
     );
     await logWecomEvent(

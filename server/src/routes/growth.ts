@@ -43,6 +43,12 @@ import {
   runCommentTaskBatch,
   cancelCommentTaskBatch,
   claimCommentTask,
+  listCommentClaims,
+  cancelCommentClaim,
+  getCommentNodeStats,
+  listLeadPool,
+  bindLeadWecom,
+  syncLeadWecomStatus,
   deletePoolCommentTask,
   getGrowthOverview,
   ensureGrowthDevice,
@@ -71,6 +77,16 @@ import {
   claimGrowthExposureAction,
   completeGrowthExposureTask,
 } from '../services/growthRepository';
+import {
+  listComprehensiveTasks,
+  getComprehensiveTask,
+  saveComprehensiveTask,
+  deleteComprehensiveTask,
+  setComprehensiveStatus,
+  runComprehensiveNode,
+  listComprehensiveRuns,
+  listComprehensiveOptions,
+} from '../services/growthComprehensive';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
 import { decrypt } from '../utils/crypto';
@@ -609,7 +625,7 @@ router.post('/comment-tasks/:id/cancel', async (req, res) => {
   }
 });
 
-/** 任务池派单：指定业务员（默认全部账号，可传 account_ids 取消部分账号） */
+/** v3.0 领取任务模板：模板可复用，同一模板可被多个业务员/账号分别领取 */
 router.post('/comment-tasks/:id/claim', async (req, res) => {
   try {
     const { agent_id, account_ids } = req.body || {};
@@ -627,12 +643,48 @@ router.post('/comment-tasks/:id/claim', async (req, res) => {
   }
 });
 
-/** 删除任务池中尚未派单的任务 */
+/** 删除评论任务模板：存在未完成领取时禁止删除 */
 router.delete('/comment-tasks/:id', async (req, res) => {
   try {
     const ok = await deletePoolCommentTask(getUserId(req), Number(req.params.id));
-    if (!ok) return fail(res, '任务不存在或已派单，无法删除');
+    if (!ok) return fail(res, '任务不存在或仍被业务员执行中，无法删除');
     res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 评论领取记录 / 节点统计 ---------------- */
+
+router.get('/comment-claims', async (req, res) => {
+  try {
+    const list = await listCommentClaims(getUserId(req), {
+      machineId: req.query.machine_id ? String(req.query.machine_id) : undefined,
+      agentId: req.query.agent_id ? Number(req.query.agent_id) : undefined,
+      taskId: req.query.task_id ? Number(req.query.task_id) : undefined,
+    });
+    res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comment-claims/:id/cancel', async (req, res) => {
+  try {
+    const claim = await cancelCommentClaim(getUserId(req), Number(req.params.id));
+    if (!claim) return fail(res, '领取记录不存在或已完成', 404);
+    res.json({ code: 200, data: claim });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/comment-node-stats', async (req, res) => {
+  try {
+    res.json({
+      code: 200,
+      data: await getCommentNodeStats(getUserId(req), String(req.query.machine_id || '')),
+    });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -731,13 +783,18 @@ router.get('/worker/comment-task', async (req, res) => {
 
 router.post('/worker/comment-task/:id/result', async (req, res) => {
   try {
-    const { status, error_msg, comments } = req.body || {};
+    const { status, error_msg, comments, claim_id } = req.body || {};
     if (!['done', 'failed'].includes(status)) return fail(res, 'status 必须为 done/failed');
-    const result = await completeCommentTask(getUserId(req), Number(req.params.id), {
-      status,
-      error_msg,
-      comments,
-    });
+    const result = await completeCommentTask(
+      getUserId(req),
+      Number(req.params.id),
+      {
+        status,
+        error_msg,
+        comments,
+      },
+      claim_id ? Number(claim_id) : undefined,
+    );
     if (!result) return fail(res, '任务不存在', 404);
     res.json({ code: 200, data: result });
   } catch (err: any) {
@@ -836,6 +893,41 @@ router.get('/leads', async (req, res) => {
       limit: req.query.limit ? Number(req.query.limit) : undefined,
     });
     res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/** v3.0 微信承接线索池：评论截流沉积线索 + 企微好友通过状态 */
+router.get('/lead-pool', async (req, res) => {
+  try {
+    const list = await listLeadPool(getUserId(req), {
+      sourceType: req.query.sourceType ? String(req.query.sourceType) : undefined,
+      friendStatus: req.query.friendStatus ? String(req.query.friendStatus) : undefined,
+      stage: req.query.stage ? String(req.query.stage) : undefined,
+      keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/leads/:id/wecom', async (req, res) => {
+  try {
+    const { external_userid } = req.body || {};
+    const result = await bindLeadWecom(getUserId(req), Number(req.params.id), String(external_userid || ''));
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/leads/wecom-sync', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await syncLeadWecomStatus(getUserId(req)) });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -1265,6 +1357,139 @@ router.post('/worker/watch/:accountId/result', async (req, res) => {
     const state = await completeWatch(getUserId(req), Number(req.params.accountId), { status, error_msg });
     if (!state) return fail(res, '值守配置不存在', 404);
     res.json({ code: 200, data: state });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 综合任务：节点图 / 循环 / 触发 ---------------- */
+
+router.get('/comprehensive/options', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listComprehensiveOptions(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/comprehensive-tasks', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listComprehensiveTasks(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comprehensive-tasks', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await saveComprehensiveTask(getUserId(req), null, {
+      name: body.name,
+      goal: body.goal,
+      graph: body.graph,
+      nodes: Array.isArray(body.nodes) ? body.nodes : [],
+    });
+    if (!result || 'error' in result) return fail(res, result && 'error' in result ? String(result.error) : '创建失败');
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/comprehensive-tasks/:id', async (req, res) => {
+  try {
+    const detail = await getComprehensiveTask(getUserId(req), Number(req.params.id));
+    if (!detail) return fail(res, '综合任务不存在', 404);
+    res.json({ code: 200, data: detail });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/comprehensive-tasks/:id', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const detail = await saveComprehensiveTask(getUserId(req), Number(req.params.id), {
+      name: body.name,
+      goal: body.goal,
+      graph: body.graph,
+      nodes: Array.isArray(body.nodes) ? body.nodes : undefined,
+    });
+    if (!detail || 'error' in detail) return fail(res, detail && 'error' in detail ? String(detail.error) : '保存失败');
+    res.json({ code: 200, data: detail });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/comprehensive-tasks/:id', async (req, res) => {
+  try {
+    const ok = await deleteComprehensiveTask(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '综合任务不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comprehensive-tasks/:id/activate', async (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const taskId = Number(req.params.id);
+    const result = await setComprehensiveStatus(userId, taskId, 'active');
+    if (!result || 'error' in result) return fail(res, result && 'error' in result ? String(result.error) : '启动失败');
+    // 单次节点启动即执行；循环 / 触发节点交给调度器
+    const singles = result.nodes.filter((n: any) => n.node_type === 'single' && n.status === 'pending');
+    const runs: any[] = [];
+    for (const node of singles) {
+      const run = await runComprehensiveNode(userId, taskId, Number(node.id), 'manual');
+      runs.push({ node_id: node.id, title: node.title, ...run });
+    }
+    const refreshed = await getComprehensiveTask(userId, taskId);
+    res.json({ code: 200, data: { ...(refreshed || result), runs } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comprehensive-tasks/:id/pause', async (req, res) => {
+  try {
+    const result = await setComprehensiveStatus(getUserId(req), Number(req.params.id), 'paused');
+    if (!result || 'error' in result) return fail(res, result && 'error' in result ? String(result.error) : '暂停失败');
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comprehensive-tasks/:id/run', async (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const taskId = Number(req.params.id);
+    const nodeId = req.body?.node_id ? Number(req.body.node_id) : 0;
+    const detail = await getComprehensiveTask(userId, taskId);
+    if (!detail) return fail(res, '综合任务不存在', 404);
+    const targets = nodeId
+      ? detail.nodes.filter((n: any) => Number(n.id) === nodeId)
+      : detail.nodes;
+    if (targets.length === 0) return fail(res, '没有可运行的节点');
+    const results: any[] = [];
+    for (const node of targets) {
+      const result = await runComprehensiveNode(userId, taskId, Number(node.id), 'manual');
+      results.push({ node_id: node.id, title: node.title, ...result });
+    }
+    res.json({ code: 200, data: results });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/comprehensive-tasks/:id/runs', async (req, res) => {
+  try {
+    res.json({
+      code: 200,
+      data: await listComprehensiveRuns(getUserId(req), Number(req.params.id)),
+    });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

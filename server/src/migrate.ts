@@ -4516,7 +4516,91 @@ export async function migrate() {
         AND pa.growth_agent_id IS NOT NULL
     `);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure）');
+    // v3.0 评论任务领取制：任务模板可复用，领取记录独立存储
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_comment_claim (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        task_id INTEGER NOT NULL REFERENCES growth_comment_task(id) ON DELETE CASCADE,
+        agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL,
+        account_id INTEGER NOT NULL REFERENCES platform_auth(id) ON DELETE CASCADE,
+        machine_id VARCHAR(64),
+        status VARCHAR(16) DEFAULT 'claimed',
+        run_count INTEGER DEFAULT 0,
+        comment_count INTEGER DEFAULT 0,
+        lead_count INTEGER DEFAULT 0,
+        last_run_at TIMESTAMP,
+        claimed_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        error_msg TEXT,
+        UNIQUE(task_id, account_id)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_claim_user ON growth_comment_claim(user_id, status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_claim_agent ON growth_comment_claim(agent_id, status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_claim_machine ON growth_comment_claim(machine_id, status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_claim_task ON growth_comment_claim(task_id, status)`);
+
+    // v3.0 线索企业微信好友状态（线索池 / 微信承接）
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS wecom_external_userid VARCHAR(128)`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS wecom_friend_status VARCHAR(16) DEFAULT 'none'`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS wecom_friend_synced_at TIMESTAMP`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_lead_wecom ON growth_lead(user_id, wecom_friend_status)`);
+
+    // v3.0 综合任务：节点图 + 单次/循环/触发节点 + 运行日志
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_comprehensive_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        goal TEXT,
+        status VARCHAR(16) DEFAULT 'draft',
+        graph JSONB DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comprehensive_user ON growth_comprehensive_task(user_id, created_at DESC)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_comprehensive_node (
+        id SERIAL PRIMARY KEY,
+        task_id INTEGER NOT NULL REFERENCES growth_comprehensive_task(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL,
+        node_key VARCHAR(64) NOT NULL,
+        node_type VARCHAR(16) NOT NULL,
+        stage VARCHAR(24) NOT NULL,
+        title VARCHAR(128),
+        config JSONB DEFAULT '{}'::jsonb,
+        status VARCHAR(16) DEFAULT 'draft',
+        seq INTEGER DEFAULT 1,
+        last_run_at TIMESTAMP,
+        next_run_at TIMESTAMP,
+        run_count INTEGER DEFAULT 0,
+        error_msg TEXT,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(task_id, node_key)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comprehensive_node_task ON growth_comprehensive_node(task_id, seq)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_comprehensive_run (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        task_id INTEGER NOT NULL REFERENCES growth_comprehensive_task(id) ON DELETE CASCADE,
+        node_id INTEGER REFERENCES growth_comprehensive_node(id) ON DELETE SET NULL,
+        action VARCHAR(24) NOT NULL,
+        status VARCHAR(16) NOT NULL,
+        detail JSONB,
+        error_msg TEXT,
+        started_at TIMESTAMP DEFAULT NOW(),
+        finished_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comprehensive_run_task ON growth_comprehensive_run(task_id, created_at DESC)`);
+
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment_claim / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure / comprehensive）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

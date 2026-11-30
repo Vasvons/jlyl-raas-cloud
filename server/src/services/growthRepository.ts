@@ -997,11 +997,19 @@ export async function listCommentTasks(userId: number) {
   const result = await query(
     `SELECT t.*, pa.account_name, ga.name AS agent_name,
             (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id) AS comment_count,
-            (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id AND c.intent_level = 'A') AS a_count
+            (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id AND c.intent_level = 'A') AS a_count,
+            (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id AND c.intent_level = 'B') AS b_count,
+            (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = t.id AND c.intent_level = 'C') AS c_count,
+            (SELECT COUNT(*)::int FROM growth_comment_claim cc WHERE cc.task_id = t.id AND cc.status <> 'cancelled') AS claim_count,
+            (SELECT COUNT(*)::int FROM growth_comment_claim cc WHERE cc.task_id = t.id AND cc.status IN ('claimed','running')) AS active_claim_count,
+            (SELECT COUNT(DISTINCT cc.agent_id)::int FROM growth_comment_claim cc WHERE cc.task_id = t.id AND cc.status <> 'cancelled') AS claim_agent_count
      FROM growth_comment_task t
      LEFT JOIN platform_auth pa ON pa.id = t.account_id
      LEFT JOIN growth_agent ga ON ga.id = t.agent_id
      WHERE t.user_id = $1
+       AND (t.account_id IS NULL OR EXISTS (
+         SELECT 1 FROM growth_comment_claim cc WHERE cc.task_id = t.id
+       ))
      ORDER BY t.created_at DESC
      LIMIT 100`,
     [userId],
@@ -1056,10 +1064,10 @@ export async function cancelCommentTaskBatch(userId: number, batchId: string) {
 }
 
 /**
- * 任务池派单：把池中任务派给业务员并立即开始运行。
+ * v3.0 领取任务：任务模板可被多个业务员/账号重复领取，模板本身不消耗。
  * - 业务员必须已绑定负责设备
- * - 默认使用该业务员名下全部抖音账号；accountIds 可指定子集（默认全选可取消）
- * - 池任务转为第一条账号任务，其余账号复制同样配置，共享新的 batch_id，状态直接置为 pending
+ * - 默认使用该业务员名下全部抖音账号；accountIds 可指定子集
+ * - 领取记录写入 growth_comment_claim，同一模板 + 账号重复领取时重置为 claimed
  */
 export async function claimCommentTask(
   userId: number,
@@ -1072,14 +1080,14 @@ export async function claimCommentTask(
     await client.query('BEGIN');
     const taskRes = await client.query(
       `SELECT * FROM growth_comment_task
-       WHERE id = $1 AND user_id = $2 AND status = 'pool'
+       WHERE id = $1 AND user_id = $2
        FOR UPDATE`,
       [taskId, userId],
     );
     const task = taskRes.rows[0];
     if (!task) {
       await client.query('ROLLBACK');
-      return { error: '任务不存在或已派单' as const };
+      return { error: '任务模板不存在' as const };
     }
 
     const agentRes = await client.query(
@@ -1119,34 +1127,30 @@ export async function claimCommentTask(
       return { error: '该业务员名下没有可执行的抖音账号（需归属该设备）' as const };
     }
 
-    const batchId = crypto.randomUUID();
-    const [firstAccountId, ...rest] = ids;
-    const updated = await client.query(
-      `UPDATE growth_comment_task
-       SET account_id = $2, agent_id = $3, batch_id = $4,
-           status = 'pending', claimed_at = NOW(), updated_at = NOW(), error_msg = NULL
-       WHERE id = $1
-       RETURNING *`,
-      [taskId, firstAccountId, agentId, batchId],
-    );
-    const tasks: any[] = [updated.rows[0]];
-    for (const accountId of rest) {
-      const inserted = await client.query(
-        `INSERT INTO growth_comment_task
-           (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
-            scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
-            ai_profile, account_id, agent_id, batch_id, max_comments, auto_dm, status, claimed_at)
-         SELECT user_id, name, target_type, target_url, keyword, keywords, benchmarks,
-                scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
-                ai_profile, $2, $3, $4, max_comments, auto_dm, 'pending', NOW()
-         FROM growth_comment_task WHERE id = $1
+    const claims: any[] = [];
+    for (const accountId of ids) {
+      const upserted = await client.query(
+        `INSERT INTO growth_comment_claim
+           (user_id, task_id, agent_id, account_id, machine_id, status, claimed_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'claimed', NOW(), NOW())
+         ON CONFLICT (task_id, account_id) DO UPDATE SET
+           agent_id = EXCLUDED.agent_id,
+           machine_id = EXCLUDED.machine_id,
+           status = CASE WHEN growth_comment_claim.status = 'running' THEN 'running' ELSE 'claimed' END,
+           error_msg = NULL,
+           claimed_at = NOW(),
+           updated_at = NOW()
          RETURNING *`,
-        [taskId, accountId, agentId, batchId],
+        [userId, taskId, agentId, accountId, device.machine_id],
       );
-      tasks.push(inserted.rows[0]);
+      claims.push(upserted.rows[0]);
     }
     await client.query('COMMIT');
-    return { batch_id: batchId, tasks };
+    await auditGrowth(userId, 'comment_task.claim', 'comment_task', task.id, {
+      agent_id: agentId,
+      account_ids: ids,
+    });
+    return { task, claims };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
@@ -1155,13 +1159,247 @@ export async function claimCommentTask(
   }
 }
 
-/** 删除任务池中尚未派单的任务 */
-export async function deletePoolCommentTask(userId: number, taskId: number) {
+/** v3.0 领取记录列表（可按设备 / 业务员 / 模板筛选） */
+export async function listCommentClaims(
+  userId: number,
+  filters: { machineId?: string; agentId?: number; taskId?: number } = {},
+) {
+  const params: any[] = [userId];
+  const where: string[] = ['c.user_id = $1'];
+  if (filters.machineId) {
+    params.push(filters.machineId);
+    where.push(`c.machine_id = $${params.length}`);
+  }
+  if (filters.agentId) {
+    params.push(filters.agentId);
+    where.push(`c.agent_id = $${params.length}`);
+  }
+  if (filters.taskId) {
+    params.push(filters.taskId);
+    where.push(`c.task_id = $${params.length}`);
+  }
   const result = await query(
-    `DELETE FROM growth_comment_task WHERE id = $1 AND user_id = $2 AND status = 'pool'`,
+    `SELECT c.*, t.name AS task_name, t.keywords, t.target_type,
+            ga.name AS agent_name, pa.account_name, pa.health_status, pa.avatar_url
+     FROM growth_comment_claim c
+     JOIN growth_comment_task t ON t.id = c.task_id
+     LEFT JOIN growth_agent ga ON ga.id = c.agent_id
+     LEFT JOIN platform_auth pa ON pa.id = c.account_id
+     WHERE ${where.join(' AND ')}
+     ORDER BY c.updated_at DESC
+     LIMIT 500`,
+    params,
+  );
+  return result.rows;
+}
+
+/** v3.0 取消领取（仅未完成状态可取消） */
+export async function cancelCommentClaim(userId: number, claimId: number) {
+  const result = await query(
+    `UPDATE growth_comment_claim
+     SET status = 'cancelled', updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status IN ('claimed','running')
+     RETURNING *`,
+    [claimId, userId],
+  );
+  return result.rows[0] || null;
+}
+
+/** 删除评论任务模板：存在未完成领取时禁止删除 */
+export async function deletePoolCommentTask(userId: number, taskId: number) {
+  const busy = await query(
+    `SELECT 1 FROM growth_comment_claim
+     WHERE task_id = $1 AND user_id = $2 AND status IN ('claimed','running') LIMIT 1`,
+    [taskId, userId],
+  );
+  if (busy.rows[0]) return false;
+  const result = await query(
+    `DELETE FROM growth_comment_task WHERE id = $1 AND user_id = $2`,
     [taskId, userId],
   );
   return (result.rowCount || 0) > 0;
+}
+
+/** v3.0 评论截流节点统计：只看本机设备上的业务员与账号，全部来自真实数据 */
+export async function getCommentNodeStats(userId: number, machineId: string) {
+  const emptyTotals = {
+    agents: 0,
+    accounts: 0,
+    comments: 0,
+    leads: 0,
+    a_count: 0,
+    b_count: 0,
+    c_count: 0,
+    replied_count: 0,
+    reply_rate: 0,
+    active_claims: 0,
+    watch_running: 0,
+  };
+  if (!machineId) {
+    return { agents: [], totals: emptyTotals, pool_count: 0 };
+  }
+
+  const [agentRows, accountRows, commentRows, leadRows, claimRows, watchRows, poolRes] = await Promise.all([
+    query(
+      `SELECT a.id, a.name, a.role, a.status,
+              d.machine_id, d.device_name, d.last_heartbeat_at, d.status AS device_status
+       FROM growth_agent a
+       JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
+       WHERE a.user_id = $1 AND d.machine_id = $2
+       ORDER BY a.created_at ASC`,
+      [userId, machineId],
+    ),
+    query(
+      `SELECT pa.id, pa.account_name, pa.avatar_url, pa.health_status, pa.growth_agent_id AS agent_id
+       FROM platform_auth pa
+       WHERE pa.user_id = $1::text AND pa.platform_type = 'growth' AND pa.platform = 'dy'
+         AND pa.growth_agent_id IS NOT NULL AND pa.run_device_id = $2
+       ORDER BY pa.created_at ASC`,
+      [String(userId), machineId],
+    ),
+    query(
+      `SELECT c.account_id,
+              COUNT(*)::int AS comment_count,
+              COUNT(*) FILTER (WHERE c.intent_level = 'A')::int AS a_count,
+              COUNT(*) FILTER (WHERE c.intent_level = 'B')::int AS b_count,
+              COUNT(*) FILTER (WHERE c.intent_level = 'C')::int AS c_count
+       FROM growth_comment c
+       JOIN platform_auth pa ON pa.id = c.account_id
+       WHERE c.user_id = $1 AND pa.run_device_id = $2
+       GROUP BY c.account_id`,
+      [userId, machineId],
+    ),
+    query(
+      `SELECT l.account_id,
+              COUNT(*)::int AS lead_count,
+              COUNT(*) FILTER (WHERE l.last_inbound_at IS NOT NULL)::int AS replied_count
+       FROM growth_lead l
+       JOIN platform_auth pa ON pa.id = l.account_id
+       WHERE l.user_id = $1 AND pa.run_device_id = $2
+         AND (l.source_type = 'comment' OR l.comment_id IS NOT NULL)
+       GROUP BY l.account_id`,
+      [userId, machineId],
+    ),
+    query(
+      `SELECT cc.*, t.name AS task_name
+       FROM growth_comment_claim cc
+       JOIN growth_comment_task t ON t.id = cc.task_id
+       JOIN platform_auth pa ON pa.id = cc.account_id
+       WHERE cc.user_id = $1 AND pa.run_device_id = $2 AND cc.status <> 'cancelled'
+       ORDER BY cc.updated_at DESC`,
+      [userId, machineId],
+    ),
+    query(
+      `SELECT w.* FROM growth_watch_state w
+       JOIN platform_auth pa ON pa.id = w.account_id
+       WHERE w.user_id = $1 AND pa.run_device_id = $2`,
+      [userId, machineId],
+    ),
+    query(
+      `SELECT COUNT(*)::int AS count FROM growth_comment_task WHERE user_id = $1 AND status = 'pool'`,
+      [userId],
+    ),
+  ]);
+
+  const commentMap = new Map<number, any>(commentRows.rows.map((r: any) => [Number(r.account_id), r]));
+  const leadMap = new Map<number, any>(leadRows.rows.map((r: any) => [Number(r.account_id), r]));
+  const watchMap = new Map<number, any>(watchRows.rows.map((r: any) => [Number(r.account_id), r]));
+  const claimMap = new Map<number, any[]>();
+  for (const row of claimRows.rows) {
+    const accountId = Number(row.account_id);
+    if (!claimMap.has(accountId)) claimMap.set(accountId, []);
+    claimMap.get(accountId)!.push({
+      id: row.id,
+      task_id: row.task_id,
+      task_name: row.task_name,
+      status: row.status,
+      run_count: Number(row.run_count || 0),
+      comment_count: Number(row.comment_count || 0),
+      lead_count: Number(row.lead_count || 0),
+      last_run_at: row.last_run_at,
+      error_msg: row.error_msg,
+    });
+  }
+
+  const now = Date.now();
+  const agents = agentRows.rows.map((a: any) => {
+    const last = a.last_heartbeat_at ? new Date(a.last_heartbeat_at).getTime() : 0;
+    const accounts = accountRows.rows
+      .filter((r: any) => Number(r.agent_id) === Number(a.id))
+      .map((r: any) => {
+        const comments = commentMap.get(Number(r.id)) || {};
+        const leads = leadMap.get(Number(r.id)) || {};
+        const leadCount = Number(leads.lead_count || 0);
+        const repliedCount = Number(leads.replied_count || 0);
+        const watch = watchMap.get(Number(r.id)) || null;
+        return {
+          id: r.id,
+          account_name: r.account_name,
+          avatar_url: r.avatar_url,
+          health_status: r.health_status || 'normal',
+          watch: watch
+            ? {
+                enabled: watch.enabled !== false,
+                status: watch.status || 'idle',
+                interval_minutes: Number(watch.interval_minutes || 10),
+                last_check_at: watch.last_check_at,
+                error_msg: watch.error_msg,
+              }
+            : null,
+          comment_count: Number(comments.comment_count || 0),
+          a_count: Number(comments.a_count || 0),
+          b_count: Number(comments.b_count || 0),
+          c_count: Number(comments.c_count || 0),
+          lead_count: leadCount,
+          replied_count: repliedCount,
+          reply_rate: leadCount > 0 ? Math.round((repliedCount / leadCount) * 1000) / 10 : 0,
+          claims: claimMap.get(Number(r.id)) || [],
+        };
+      });
+    const sum = (key: string) => accounts.reduce((acc: number, x: any) => acc + Number(x[key] || 0), 0);
+    return {
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      status: a.status,
+      device: {
+        machine_id: a.machine_id,
+        device_name: a.device_name,
+        status: a.device_status,
+        last_heartbeat_at: a.last_heartbeat_at,
+        online: Boolean(last && now - last < DEVICE_ONLINE_MS),
+      },
+      accounts,
+      comment_count: sum('comment_count'),
+      a_count: sum('a_count'),
+      b_count: sum('b_count'),
+      c_count: sum('c_count'),
+      lead_count: sum('lead_count'),
+      replied_count: sum('replied_count'),
+      reply_rate:
+        sum('lead_count') > 0 ? Math.round((sum('replied_count') / sum('lead_count')) * 1000) / 10 : 0,
+    };
+  });
+
+  const sumAgents = (key: string) => agents.reduce((acc, a: any) => acc + Number(a[key] || 0), 0);
+  const accounts = agents.flatMap((a: any) => a.accounts);
+  const totals = {
+    agents: agents.length,
+    accounts: accounts.length,
+    comments: sumAgents('comment_count'),
+    leads: sumAgents('lead_count'),
+    a_count: sumAgents('a_count'),
+    b_count: sumAgents('b_count'),
+    c_count: sumAgents('c_count'),
+    replied_count: sumAgents('replied_count'),
+    reply_rate:
+      sumAgents('lead_count') > 0
+        ? Math.round((sumAgents('replied_count') / sumAgents('lead_count')) * 1000) / 10
+        : 0,
+    active_claims: claimRows.rows.filter((r: any) => ['claimed', 'running'].includes(r.status)).length,
+    watch_running: watchRows.rows.filter((r: any) => r.enabled !== false && r.status === 'running').length,
+  };
+  return { agents, totals, pool_count: Number(poolRes.rows[0]?.count || 0) };
 }
 
 /* ---------------- 运行看板 ---------------- */
@@ -1894,11 +2132,11 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // 回收超时任务（Worker 崩溃/断网）
+    // 回收超时领取（Worker 崩溃/断网）
     await client.query(
-      `UPDATE growth_comment_task
+      `UPDATE growth_comment_claim
        SET status = 'failed', error_msg = COALESCE(error_msg, '执行超时，已自动回收'), updated_at = NOW()
-       WHERE status = 'running' AND updated_at < NOW() - INTERVAL '20 minutes'`,
+       WHERE status = 'running' AND COALESCE(last_run_at, claimed_at) < NOW() - INTERVAL '20 minutes'`,
     );
     let deviceAgentId = 0;
     if (machineId) {
@@ -1915,14 +2153,16 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
       deviceAgentId = Number(dev.rows[0].agent_id);
     }
     const candidate = await client.query(
-      `SELECT t.id, t.account_id, pa.platform
-       FROM growth_comment_task t
-       JOIN platform_auth pa ON pa.id = t.account_id
-       LEFT JOIN growth_action_policy p ON p.user_id = t.user_id AND p.action = 'comment_collect'
-       LEFT JOIN growth_action_usage u ON u.user_id = t.user_id AND u.account_id = t.account_id
+      `SELECT t.*, c.id AS claim_id, c.account_id AS claim_account_id, c.agent_id AS claim_agent_id,
+              c.claimed_at AS claim_claimed_at, pa.platform
+       FROM growth_comment_claim c
+       JOIN growth_comment_task t ON t.id = c.task_id
+       JOIN platform_auth pa ON pa.id = c.account_id
+       LEFT JOIN growth_action_policy p ON p.user_id = c.user_id AND p.action = 'comment_collect'
+       LEFT JOIN growth_action_usage u ON u.user_id = c.user_id AND u.account_id = c.account_id
          AND u.action = 'comment_collect' AND u.usage_date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date
-       LEFT JOIN growth_account_guard g ON g.account_id = t.account_id
-       WHERE t.status = 'pending' AND t.user_id = $1
+       LEFT JOIN growth_account_guard g ON g.account_id = c.account_id
+       WHERE c.status = 'claimed' AND c.user_id = $1
          AND pa.platform_type = 'growth'
          AND COALESCE(pa.health_status, 'normal') = 'normal'
          AND COALESCE(p.enabled, TRUE)
@@ -1935,19 +2175,19 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
          )
          AND COALESCE(u.count, 0) < COALESCE(p.daily_limit, 20)
          AND (
-           COALESCE(p.min_interval_sec, 0) = 0 OR t.last_run_at IS NULL OR
-           t.last_run_at < NOW() - (COALESCE(p.min_interval_sec, 0) || ' seconds')::interval
+           COALESCE(p.min_interval_sec, 0) = 0 OR c.last_run_at IS NULL OR
+           c.last_run_at < NOW() - (COALESCE(p.min_interval_sec, 0) || ' seconds')::interval
          )
          AND (g.paused_until IS NULL OR g.paused_until <= NOW())
          AND ($2 = '' OR (
            pa.run_device_id = $2
            AND pa.growth_agent_id = $3
-           AND (t.agent_id = $3 OR t.agent_id IS NULL)
+           AND c.agent_id = $3
          ))
          AND ($2 = '' OR pa.lease_device_id IS NULL OR pa.lease_device_id = $2 OR pa.lease_expires_at < NOW())
-       ORDER BY t.created_at ASC
+       ORDER BY c.claimed_at ASC
        LIMIT 1
-       FOR UPDATE OF t SKIP LOCKED`,
+       FOR UPDATE OF c SKIP LOCKED`,
       [userId, machineId, deviceAgentId],
     );
     const cand = candidate.rows[0];
@@ -1956,31 +2196,41 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
       return null;
     }
     if (
-      cand.account_id &&
-      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId))
+      cand.claim_account_id &&
+      !(await claimAccountForDevice(client, userId, Number(cand.claim_account_id), machineId))
     ) {
       await client.query('ROLLBACK');
       return null;
     }
     const picked = await client.query(
-      `UPDATE growth_comment_task
+      `UPDATE growth_comment_claim
        SET status = 'running', last_run_at = NOW(), updated_at = NOW(), error_msg = NULL
        WHERE id = $1
        RETURNING *`,
-      [cand.id],
+      [cand.claim_id],
     );
-    await bumpActionUsage(client, userId, Number(cand.account_id), 'comment_collect');
+    await bumpActionUsage(client, userId, Number(cand.claim_account_id), 'comment_collect');
     const accountInfo = await client.query(
       `SELECT pa.account_name, pa.storage_state,
               pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
        FROM platform_auth pa
        LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
        WHERE pa.id = $1`,
-      [cand.account_id],
+      [cand.claim_account_id],
     );
     await client.query('COMMIT');
-    const row = { ...picked.rows[0], ...(accountInfo.rows[0] || {}) };
-    if (!row) return null;
+    const row: any = {
+      ...cand,
+      ...(accountInfo.rows[0] || {}),
+      id: Number(cand.id),
+      claim_id: Number(cand.claim_id),
+      account_id: Number(cand.claim_account_id),
+      agent_id: Number(cand.claim_agent_id),
+    };
+    delete row.claim_account_id;
+    delete row.claim_agent_id;
+    delete row.claim_claimed_at;
+    if (!picked.rows[0]) return null;
     let proxy = null;
     if (row.proxy_endpoint) {
       let password = row.proxy_password || '';
@@ -2073,6 +2323,7 @@ export async function completeCommentTask(
   userId: number,
   taskId: number,
   payload: { status: 'done' | 'failed'; error_msg?: string; comments?: GrowthCommentInput[] },
+  claimId?: number,
 ) {
   const client = await pool.connect();
   let inserted = 0;
@@ -2088,6 +2339,30 @@ export async function completeCommentTask(
       return null;
     }
     const task = taskRow.rows[0];
+
+    // v3.0 领取制：优先按 claim_id 定位执行记录；兼容旧协议时取最近 running 的领取
+    let claim: any = null;
+    if (claimId) {
+      const claimRes = await client.query(
+        `SELECT * FROM growth_comment_claim WHERE id = $1 AND task_id = $2 AND user_id = $3 FOR UPDATE`,
+        [claimId, taskId, userId],
+      );
+      claim = claimRes.rows[0] || null;
+    }
+    if (!claim) {
+      const claimRes = await client.query(
+        `SELECT * FROM growth_comment_claim
+         WHERE task_id = $1 AND user_id = $2 AND status = 'running'
+         ORDER BY last_run_at DESC NULLS LAST, id DESC LIMIT 1 FOR UPDATE`,
+        [taskId, userId],
+      );
+      claim = claimRes.rows[0] || null;
+    }
+    if (claim) {
+      // 用实际领取账号覆盖模板上的空账号，保证评论归属、自动私信、业务员介绍正确
+      task.account_id = claim.account_id;
+      task.agent_id = claim.agent_id;
+    }
 
     // 账号归属业务员时，自动私信开场白使用该业务员的自我介绍
     let agentIntro = '';
@@ -2193,12 +2468,30 @@ export async function completeCommentTask(
       }
     }
 
-    await client.query(
-      `UPDATE growth_comment_task
-       SET status = $3, error_msg = $4, updated_at = NOW()
-       WHERE id = $1 AND user_id = $2`,
-      [taskId, userId, payload.status, payload.error_msg || null],
-    );
+    if (claim) {
+      await client.query(
+        `UPDATE growth_comment_claim
+         SET status = $2, error_msg = $3,
+             run_count = run_count + 1,
+             last_run_at = NOW(),
+             updated_at = NOW(),
+             comment_count = (SELECT COUNT(*)::int FROM growth_comment c WHERE c.task_id = $4 AND c.account_id = $5),
+             lead_count = (
+               SELECT COUNT(DISTINCT l.id)::int FROM growth_lead l
+               JOIN growth_comment c ON c.id = l.comment_id
+               WHERE c.task_id = $4 AND c.account_id = $5
+             )
+         WHERE id = $1`,
+        [claim.id, payload.status === 'done' ? 'done' : 'failed', payload.error_msg || null, taskId, claim.account_id],
+      );
+    } else {
+      await client.query(
+        `UPDATE growth_comment_task
+         SET status = $3, error_msg = $4, updated_at = NOW()
+         WHERE id = $1 AND user_id = $2`,
+        [taskId, userId, payload.status, payload.error_msg || null],
+      );
+    }
     await client.query('COMMIT');
     await reportGrowthAccountGuard(
       userId,
@@ -2672,6 +2965,108 @@ export async function getLeadMessages(userId: number, leadId: number) {
     lead.rows[0].unread_count = 0;
   }
   return { lead: lead.rows[0], messages: messages.rows };
+}
+
+/** v3.0 微信承接线索池：评论截流沉积线索 + 企微好友通过状态 */
+export async function listLeadPool(
+  userId: number,
+  filters: {
+    sourceType?: string;
+    friendStatus?: string;
+    stage?: string;
+    keyword?: string;
+    limit?: number;
+  } = {},
+) {
+  const params: any[] = [userId];
+  const where: string[] = ['l.user_id = $1'];
+  if (filters.sourceType && filters.sourceType !== 'all') {
+    params.push(filters.sourceType);
+    where.push(
+      `COALESCE(l.source_type, CASE WHEN l.comment_id IS NOT NULL THEN 'comment' ELSE 'dm' END) = $${params.length}`,
+    );
+  }
+  if (filters.friendStatus && filters.friendStatus !== 'all') {
+    params.push(filters.friendStatus);
+    where.push(`COALESCE(l.wecom_friend_status, 'none') = $${params.length}`);
+  }
+  if (filters.stage && filters.stage !== 'all') {
+    params.push(filters.stage);
+    where.push(`l.stage = $${params.length}`);
+  }
+  if (filters.keyword) {
+    params.push(`%${String(filters.keyword).trim()}%`);
+    where.push(
+      `(l.user_name ILIKE $${params.length} OR l.last_message ILIKE $${params.length}
+        OR l.contact_phone ILIKE $${params.length} OR l.contact_wechat ILIKE $${params.length})`,
+    );
+  }
+  params.push(Math.max(1, Math.min(500, Number(filters.limit) || 300)));
+  const result = await query(
+    `SELECT l.*,
+            pa.account_name,
+            ga.name AS agent_name,
+            (SELECT COUNT(*)::int FROM growth_message m WHERE m.lead_id = l.id) AS message_count
+     FROM growth_lead l
+     LEFT JOIN platform_auth pa ON pa.id = l.account_id
+     LEFT JOIN growth_agent ga ON ga.id = COALESCE(l.agent_id, pa.growth_agent_id)
+     WHERE ${where.join(' AND ')}
+     ORDER BY l.last_message_at DESC NULLS LAST, l.created_at DESC
+     LIMIT $${params.length}`,
+    params,
+  );
+  return result.rows;
+}
+
+/** v3.0 手动绑定企微客户：客户表存在则视为已通过，否则待通过 */
+export async function bindLeadWecom(userId: number, leadId: number, externalUserid: string) {
+  const uid = String(externalUserid || '').trim();
+  if (!uid) return { error: '请填写企微客户 external_userid' as const };
+  const customer = await query(
+    `SELECT id, COALESCE(state, '') AS state FROM growth_wecom_customer
+     WHERE user_id = $1 AND external_userid = $2`,
+    [userId, uid],
+  );
+  const passed = customer.rows.length > 0 && customer.rows[0].state !== 'deleted';
+  const result = await query(
+    `UPDATE growth_lead
+     SET wecom_external_userid = $3, wecom_friend_status = $4,
+         wecom_friend_synced_at = NOW(), updated_at = NOW()
+     WHERE id = $1 AND user_id = $2
+     RETURNING *`,
+    [leadId, userId, uid, passed ? 'passed' : 'pending'],
+  );
+  if (!result.rows[0]) return { error: '线索不存在' as const };
+  return { lead: result.rows[0], matched: passed };
+}
+
+/** v3.0 同步企微好友状态：已绑定按客户表校准，未绑定按 state=lead_<id> 自动关联 */
+export async function syncLeadWecomStatus(userId: number) {
+  const synced = await query(
+    `UPDATE growth_lead l
+     SET wecom_friend_status = CASE
+           WHEN EXISTS (
+             SELECT 1 FROM growth_wecom_customer c
+             WHERE c.user_id = l.user_id AND c.external_userid = l.wecom_external_userid
+               AND COALESCE(c.state, '') <> 'deleted'
+           ) THEN 'passed' ELSE 'failed' END,
+         wecom_friend_synced_at = NOW(), updated_at = NOW()
+     WHERE l.user_id = $1 AND l.wecom_external_userid IS NOT NULL`,
+    [userId],
+  );
+  const matched = await query(
+    `UPDATE growth_lead l
+     SET wecom_external_userid = c.external_userid,
+         wecom_friend_status = 'passed',
+         wecom_friend_synced_at = NOW(), updated_at = NOW()
+     FROM growth_wecom_customer c
+     WHERE l.user_id = $1 AND l.wecom_external_userid IS NULL
+       AND c.user_id = l.user_id
+       AND COALESCE(c.state, '') ~ '^lead[-_][0-9]+$'
+       AND SUBSTRING(c.state FROM '^lead[-_]([0-9]+)$')::int = l.id`,
+    [userId],
+  );
+  return { synced: synced.rowCount || 0, matched: matched.rowCount || 0 };
 }
 
 export async function updateGrowthLead(

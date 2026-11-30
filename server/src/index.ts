@@ -40,6 +40,8 @@ import xhsRoutes from './routes/xhs';
 import imageModelConfigRoutes from './routes/imageModelConfig';
 import { startRealCollectScheduler } from './services/realCollect/scheduler';
 import { startAeoScheduler } from './services/aeo/scheduler';
+// v3.0 综合任务调度器（循环节点 / 触发节点）
+import { startGrowthComprehensiveScheduler } from './services/growthComprehensiveScheduler';
 import { initWsServer } from './wsServer';
 // v3.8.7：发布守护进程兜底扫描器
 import { startGuardianSweeper } from './services/publishGuardian';
@@ -446,6 +448,9 @@ async function start() {
 
     // 启动 AEO 日报调度器
     startAeoScheduler();
+
+    // v3.0 综合任务调度器：循环节点到期执行 + 触发节点条件评估
+    startGrowthComprehensiveScheduler();
 
     // v2.4.0：启动 HTTP 服务 + 挂载 WebSocket 服务端
     // 复用 3002 端口，WS 路径 /ws，与 HTTP 路由互不冲突
