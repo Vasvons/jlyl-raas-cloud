@@ -2992,7 +2992,7 @@ router.post('/publish-accounts', async (req: Request, res: Response) => {
 router.put('/publish-accounts/:id', async (req: Request, res: Response) => {
   try {
     const id = Number(req.params.id);
-    const { storage_state, status, health_status, proxy_id, account_name, avatar_url, expires_at, publish_daily_limit, publish_mode, xhs_account_type } = req.body;
+    const { storage_state, status, health_status, proxy_id, account_name, avatar_url, expires_at, publish_daily_limit, publish_mode, publish_interval_sec, publish_retry_max, xhs_account_type } = req.body;
     if (storage_state) {
       await updatePublishAccountStorageState(id, storage_state, expires_at);
     } else if (expires_at !== undefined) {
@@ -3027,6 +3027,21 @@ router.put('/publish-accounts/:id', async (req: Request, res: Response) => {
         return res.status(400).json({ code: 400, message: 'publish_mode 必须是 publish 或 mass' });
       }
       await query('UPDATE platform_auth SET publish_mode = $1 WHERE id = $2', [mode, id]);
+    }
+    // v1.10：账号级发布间隔与重试上限
+    if (publish_interval_sec !== undefined) {
+      const sec = Number(publish_interval_sec);
+      if (!Number.isFinite(sec) || sec < 0 || sec > 86400) {
+        return res.status(400).json({ code: 400, message: 'publish_interval_sec 必须是 0-86400 之间的整数' });
+      }
+      await query('UPDATE platform_auth SET publish_interval_sec = $1 WHERE id = $2', [Math.round(sec), id]);
+    }
+    if (publish_retry_max !== undefined) {
+      const retry = Number(publish_retry_max);
+      if (!Number.isFinite(retry) || retry < 0 || retry > 10) {
+        return res.status(400).json({ code: 400, message: 'publish_retry_max 必须是 0-10 之间的整数' });
+      }
+      await query('UPDATE platform_auth SET publish_retry_max = $1 WHERE id = $2', [Math.round(retry), id]);
     }
     // v2.12.0 P4：小红书账号类型（蓝V官号 / 种草达人），用于给历史账号补标记
     if (xhs_account_type !== undefined) {

@@ -7964,6 +7964,11 @@ async function selectBestAccountForPublish(
          OR publish_last_used_date < CURRENT_DATE
          OR publish_used_today < publish_daily_limit
        )
+       AND (
+         COALESCE(publish_interval_sec, 0) <= 0
+         OR last_used_at IS NULL
+         OR last_used_at <= NOW() - make_interval(secs => publish_interval_sec)
+       )
        ${scopeSql}
      ORDER BY
        (publish_daily_limit - COALESCE(
@@ -8047,6 +8052,7 @@ export async function getPendingPublishRecords(limit: number, agentUserId?: numb
          WHERE pr.status = 'pending'
            AND pt.status IN ('pending', 'processing')
            AND (pt.scheduled_at IS NULL OR pt.scheduled_at <= NOW())
+           AND (pr.next_retry_at IS NULL OR pr.next_retry_at <= NOW())
            ${agentUserId ? 'AND pt.user_id = $2' : ''}
        ),
        ranked AS (
@@ -8066,6 +8072,11 @@ export async function getPendingPublishRecords(limit: number, agentUserId?: numb
                     pa.publish_last_used_date IS NULL
                     OR pa.publish_last_used_date < CURRENT_DATE
                     OR pa.publish_used_today < pa.publish_daily_limit
+                  )
+                  AND (
+                    COALESCE(pa.publish_interval_sec, 0) <= 0
+                    OR pa.last_used_at IS NULL
+                    OR pa.last_used_at <= NOW() - make_interval(secs => pa.publish_interval_sec)
                   )
                   AND (
                     (r.is_xhs AND pa.xhs_customer_id = r.xhs_cust
@@ -8253,7 +8264,23 @@ export async function updatePublishRecordResult(
 
     // 3. 失败处理
     const currentRetry = record.retry_count || 0;
-    const canRetry = isAccountError && currentRetry < MAX_RETRY;
+    // v1.10：账号可配置重试上限与发布间隔，未配置时沿用全局上限
+    let maxRetry = MAX_RETRY;
+    let retryDelaySec = 30;
+    if (authId) {
+      const cfgRes = await client.query(
+        `SELECT publish_retry_max, publish_interval_sec FROM platform_auth WHERE id = $1`,
+        [authId]
+      );
+      const cfg = cfgRes.rows[0];
+      if (cfg) {
+        const cfgMax = Number(cfg.publish_retry_max);
+        if (Number.isFinite(cfgMax)) maxRetry = Math.max(0, Math.min(10, cfgMax));
+        const cfgInterval = Number(cfg.publish_interval_sec);
+        if (Number.isFinite(cfgInterval)) retryDelaySec = Math.max(30, cfgInterval);
+      }
+    }
+    const canRetry = isAccountError && currentRetry < maxRetry;
 
     if (canRetry) {
       // 3.1 账号类错误且未超重试次数：回滚配额、更新账号状态、record 重新排队
@@ -8286,7 +8313,7 @@ export async function updatePublishRecordResult(
           );
         }
       }
-      // record 清空账号、状态回 pending、重试次数+1
+      // record 清空账号、状态回 pending、重试次数+1；按账号发布间隔延迟重试
       await client.query(
         `UPDATE publish_record
          SET status = 'pending',
@@ -8294,9 +8321,10 @@ export async function updatePublishRecordResult(
              retry_count = retry_count + 1,
              error_msg = $2,
              started_at = NULL,
-             published_at = NULL
+             published_at = NULL,
+             next_retry_at = NOW() + make_interval(secs => $3::int)
          WHERE id = $1`,
-        [id, `[重试 ${currentRetry + 1}/${MAX_RETRY}] ${result.error_msg || ''}`.slice(0, 500)]
+        [id, `[重试 ${currentRetry + 1}/${maxRetry}] ${result.error_msg || ''}`.slice(0, 500), retryDelaySec]
       );
       return { status: 'pending', retry_queued: true };
     }

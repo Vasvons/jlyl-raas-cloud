@@ -73,6 +73,27 @@ import {
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
 import { decrypt } from '../utils/crypto';
+import {
+  listBlacklist,
+  addBlacklist,
+  deleteBlacklist,
+  listAuditLogs,
+  exportAuditCsv,
+  searchGrowthMessages,
+  getTakeoverQueue,
+  generateGrowthPlan,
+  listGrowthPlans,
+  getGrowthPlanDetail,
+  deleteGrowthPlan,
+  runGrowthPlan,
+  refreshGrowthPlan,
+  listWarmupPlans,
+  createWarmupPlan,
+  deleteWarmupPlan,
+  materializeWarmup,
+  getGrowthRoi,
+  suggestTitles,
+} from '../services/growthAdvanced';
 
 const router = Router();
 router.use(authMiddleware);
@@ -417,6 +438,7 @@ router.post('/comment-tasks', async (req, res) => {
       name, target_type, target_url, keyword, keywords, benchmarks,
       scope_industry, scope_region, needs, search_mode, video_limit,
       comments_per_video, ai_profile, account_id, agent_id, max_comments, auto_dm,
+      filters, require_confirm,
     } = req.body || {};
     if (!name || !String(name).trim()) return fail(res, '请填写任务名称');
     const type = target_type || 'search';
@@ -444,6 +466,8 @@ router.post('/comment-tasks', async (req, res) => {
       agent_id: agent_id ? Number(agent_id) : undefined,
       max_comments: max_comments ? Number(max_comments) : undefined,
       auto_dm: auto_dm !== false,
+      filters: filters && typeof filters === 'object' ? filters : undefined,
+      require_confirm: require_confirm === true,
     });
     if ('error' in result) return fail(res, String(result.error || '创建失败'));
     res.json({ code: 200, data: result });
@@ -681,6 +705,7 @@ router.put('/action-policies/:action', async (req, res) => {
     const policy = await updateGrowthActionPolicy(getUserId(req), String(req.params.action), {
       enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
       daily_limit: body.daily_limit === undefined ? undefined : Number(body.daily_limit),
+      weekly_limit: body.weekly_limit === undefined ? undefined : Number(body.weekly_limit),
       min_interval_sec: body.min_interval_sec === undefined ? undefined : Number(body.min_interval_sec),
       max_interval_sec: body.max_interval_sec === undefined ? undefined : Number(body.max_interval_sec),
       active_start: body.active_start ? String(body.active_start) : undefined,
@@ -1148,6 +1173,227 @@ router.post('/worker/watch/:accountId/result', async (req, res) => {
     const state = await completeWatch(getUserId(req), Number(req.params.accountId), { status, error_msg });
     if (!state) return fail(res, '值守配置不存在', 404);
     res.json({ code: 200, data: state });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 高级运营：名单 / 审计 / 消息 / 接管 / 计划 / 养号 / ROI ---------------- */
+
+router.get('/blacklist', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listBlacklist(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/blacklist', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await addBlacklist(getUserId(req), {
+      kind: String(body.kind || ''),
+      value: String(body.value || ''),
+      note: body.note ? String(body.note) : undefined,
+    });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result.entry });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/blacklist/:id', async (req, res) => {
+  try {
+    const ok = await deleteBlacklist(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '名单不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/audit', async (req, res) => {
+  try {
+    const data = await listAuditLogs(getUserId(req), {
+      action: req.query.action ? String(req.query.action) : undefined,
+      targetType: req.query.target_type ? String(req.query.target_type) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/audit/export', async (req, res) => {
+  try {
+    const csv = await exportAuditCsv(getUserId(req));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="growth-audit.csv"');
+    res.send('\uFEFF' + csv);
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/messages/search', async (req, res) => {
+  try {
+    const data = await searchGrowthMessages(getUserId(req), {
+      q: req.query.q ? String(req.query.q) : undefined,
+      leadId: req.query.lead_id ? Number(req.query.lead_id) : undefined,
+      accountId: req.query.account_id ? Number(req.query.account_id) : undefined,
+      days: req.query.days ? Number(req.query.days) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/takeover-queue', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await getTakeoverQueue(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/plans/generate', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await generateGrowthPlan(getUserId(req), {
+      goal: String(body.goal || ''),
+      industry: body.industry ? String(body.industry) : undefined,
+      region: body.region ? String(body.region) : undefined,
+      name: body.name ? String(body.name) : undefined,
+    });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/plans', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthPlans(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/plans/:id', async (req, res) => {
+  try {
+    const data = await getGrowthPlanDetail(getUserId(req), Number(req.params.id));
+    if (!data) return fail(res, '计划不存在', 404);
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/plans/:id', async (req, res) => {
+  try {
+    const ok = await deleteGrowthPlan(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '计划不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/plans/:id/run', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await runGrowthPlan(
+      getUserId(req),
+      Number(req.params.id),
+      body.account_id ? Number(body.account_id) : undefined,
+    );
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/plans/:id/refresh', async (req, res) => {
+  try {
+    const data = await refreshGrowthPlan(getUserId(req), Number(req.params.id));
+    if (!data) return fail(res, '计划不存在', 404);
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/warmup-plans', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listWarmupPlans(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/warmup-plans', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await createWarmupPlan(getUserId(req), {
+      account_id: Number(body.account_id || 0),
+      name: body.name ? String(body.name) : undefined,
+      days: body.days ? Number(body.days) : undefined,
+      daily_like: body.daily_like ? Number(body.daily_like) : undefined,
+      daily_follow: body.daily_follow === undefined ? undefined : Number(body.daily_follow),
+      keywords: Array.isArray(body.keywords) ? body.keywords : undefined,
+    });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result.plan });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/warmup-plans/:id', async (req, res) => {
+  try {
+    const ok = await deleteWarmupPlan(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '养号计划不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/warmup-plans/:id/materialize', async (req, res) => {
+  try {
+    const result = await materializeWarmup(getUserId(req), Number(req.params.id));
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/roi', async (req, res) => {
+  try {
+    const days = req.query.days ? Number(req.query.days) : 30;
+    res.json({ code: 200, data: await getGrowthRoi(getUserId(req), days) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/titles/suggest', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await suggestTitles(getUserId(req), {
+      topic: String(body.topic || ''),
+      platform: body.platform ? String(body.platform) : undefined,
+      count: body.count ? Number(body.count) : undefined,
+    });
+    if ('error' in result) return fail(res, String(result.error));
+    res.json({ code: 200, data: result });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

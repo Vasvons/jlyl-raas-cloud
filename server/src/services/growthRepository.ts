@@ -7,6 +7,7 @@
 import { query, pool } from '../db';
 import { decrypt } from '../utils/crypto';
 import crypto from 'crypto';
+import { extractContactInfo, loadBlacklistSet, auditGrowth } from './growthAdvanced';
 
 /* ---------------- 类型 ---------------- */
 
@@ -913,6 +914,8 @@ export async function createCommentTask(
     agent_id?: number;
     max_comments?: number;
     auto_dm?: boolean;
+    filters?: any;
+    require_confirm?: boolean;
   },
 ) {
   let accountIds: number[] = [];
@@ -945,8 +948,9 @@ export async function createCommentTask(
       `INSERT INTO growth_comment_task
          (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
           scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
-          ai_profile, account_id, agent_id, batch_id, max_comments, auto_dm, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+          ai_profile, account_id, agent_id, batch_id, max_comments, auto_dm, status,
+          filters, require_confirm)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
        RETURNING *`,
       [
         userId,
@@ -969,6 +973,8 @@ export async function createCommentTask(
         Math.max(1, Math.min(2000, Number(input.max_comments) || 300)),
         input.auto_dm !== false,
         poolMode ? 'pool' : 'draft',
+        JSON.stringify(input.filters || {}),
+        input.require_confirm === true,
       ],
     );
     tasks.push(result.rows[0]);
@@ -979,6 +985,11 @@ export async function createCommentTask(
   } else {
     for (const accountId of accountIds) await insertTask(accountId);
   }
+  await auditGrowth(userId, 'comment_task.create', 'comment_task', tasks[0]?.id, {
+    name: input.name,
+    pool: poolMode,
+    count: tasks.length,
+  });
   return { batch_id: batchId, tasks };
 }
 
@@ -1370,6 +1381,7 @@ export async function updateGrowthActionPolicy(
   input: {
     enabled?: boolean;
     daily_limit?: number;
+    weekly_limit?: number;
     min_interval_sec?: number;
     max_interval_sec?: number;
     active_start?: string;
@@ -1389,6 +1401,9 @@ export async function updateGrowthActionPolicy(
   if (input.enabled !== undefined) push('enabled', Boolean(input.enabled));
   if (input.daily_limit !== undefined) {
     push('daily_limit', Math.max(0, Math.min(1000, Number(input.daily_limit) || 0)));
+  }
+  if (input.weekly_limit !== undefined) {
+    push('weekly_limit', Math.max(0, Math.min(7000, Number(input.weekly_limit) || 0)));
   }
   if (input.min_interval_sec !== undefined) {
     push('min_interval_sec', Math.max(0, Math.min(3600, Number(input.min_interval_sec) || 0)));
@@ -2023,11 +2038,11 @@ async function maybeAutoQueueDm(
   );
   if (existedSameUser.rows[0]) return;
 
-  // 待发 + 今日已发 合计不超过日上限，避免一次采集堆积上百条
+  // 待发 + 待确认 + 今日已发 合计不超过日上限，避免一次采集堆积上百条
   const cap = await client.query(
     `SELECT COUNT(*)::int AS pending FROM growth_dm_task
      WHERE user_id = $1 AND account_id = $2
-       AND (status IN ('approved', 'sending')
+       AND (status IN ('pending_approval', 'approved', 'sending')
             OR (status = 'sent' AND sent_at::date = CURRENT_DATE))`,
     [userId, task.account_id],
   );
@@ -2040,11 +2055,12 @@ async function maybeAutoQueueDm(
 
   // 开场白优先用业务员的自我介绍，体现该业务员的风格与话术
   const content = String(agentIntro || '').trim() || scored.opening;
+  const nextStatus = task.require_confirm === true ? 'pending_approval' : 'approved';
   await client.query(
     `INSERT INTO growth_dm_task
        (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id)
-     VALUES ($1,$2,$3,$4,'dy',$5,$6,'approved','auto',$7)`,
-    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, content, task.agent_id || null],
+     VALUES ($1,$2,$3,$4,'dy',$5,$6,$7,'auto',$8)`,
+    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, content, nextStatus, task.agent_id || null],
   );
   await client.query(
     `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2`,
@@ -2086,17 +2102,34 @@ export async function completeCommentTask(
     }
 
     if (payload.status === 'done' && Array.isArray(payload.comments)) {
+      const filters = typeof task.filters === 'string' ? JSON.parse(task.filters || '{}') : task.filters || {};
+      const minLike = Math.max(0, Number(filters.min_like) || 0);
+      const minScore = Math.max(0, Math.min(100, Number(filters.min_score) || 0));
+      const includeWords: string[] = Array.isArray(filters.include_words)
+        ? filters.include_words.map((w: any) => String(w).trim()).filter(Boolean)
+        : [];
+      const excludeWords: string[] = Array.isArray(filters.exclude_words)
+        ? filters.exclude_words.map((w: any) => String(w).trim()).filter(Boolean)
+        : [];
+      const blacklist = await loadBlacklistSet(userId);
       for (const item of payload.comments) {
         const content = String(item.content || '').trim();
         if (!content) continue;
+        if (Number(item.like_count) < minLike) continue;
+        if (excludeWords.some((w) => content.includes(w))) continue;
+        if (includeWords.length > 0 && !includeWords.some((w) => content.includes(w))) continue;
+        if (blacklist.hit({ profileUrl: item.author_profile_url, name: item.author_name, text: content })) continue;
         const key = makeCommentKey(item);
         const scored = scoreGrowthComment(content);
+        if (scored.score < minScore) continue;
+        const contact = extractContactInfo(content);
         const result = await client.query(
           `INSERT INTO growth_comment
              (user_id, task_id, account_id, platform, video_url, video_title, source_keyword, comment_key,
               author_name, author_avatar, author_profile_url, content, like_count, reply_count,
-              region, comment_time, intent_score, intent_level, matched_keywords, demand_summary)
-           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+              region, comment_time, intent_score, intent_level, matched_keywords, demand_summary,
+              contact_phone, contact_wechat)
+           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
            ON CONFLICT (user_id, platform, comment_key)
            DO UPDATE SET
              task_id = EXCLUDED.task_id,
@@ -2110,7 +2143,9 @@ export async function completeCommentTask(
              intent_score = EXCLUDED.intent_score,
              intent_level = EXCLUDED.intent_level,
              matched_keywords = EXCLUDED.matched_keywords,
-             demand_summary = EXCLUDED.demand_summary
+             demand_summary = EXCLUDED.demand_summary,
+             contact_phone = COALESCE(EXCLUDED.contact_phone, growth_comment.contact_phone),
+             contact_wechat = COALESCE(EXCLUDED.contact_wechat, growth_comment.contact_wechat)
            RETURNING id, (xmax = 0) AS inserted, intent_level, author_name, author_profile_url, status`,
           [
             userId,
@@ -2132,12 +2167,26 @@ export async function completeCommentTask(
             scored.level,
             JSON.stringify(scored.matched),
             scored.summary,
+            contact.phone || null,
+            contact.wechat || null,
           ],
         );
         const row = result.rows[0];
         if (!row) continue;
         if (row.inserted) inserted += 1;
         else updated += 1;
+
+        // 留资回填：同一用户主页的线索补手机号 / 微信号
+        if ((contact.phone || contact.wechat) && item.author_profile_url) {
+          await client.query(
+            `UPDATE growth_lead
+             SET contact_phone = COALESCE($3, contact_phone),
+                 contact_wechat = COALESCE($4, contact_wechat),
+                 updated_at = NOW()
+             WHERE user_id = $1 AND profile_url = $2`,
+            [userId, item.author_profile_url, contact.phone || null, contact.wechat || null],
+          );
+        }
 
         // 采集即私信：A/B 级 + 任务开启自动私信 + 有账号归属时，直接建 approved 私信任务
         await maybeAutoQueueDm(client, userId, task, row, scored, agentIntro);
@@ -2353,6 +2402,12 @@ export async function dequeueDmTask(userId: number, machineId = '') {
            END
          )
          AND COALESCE(u.count, 0) < COALESCE(p.daily_limit, ${DM_DAILY_CAP})
+         AND (
+           COALESCE(p.weekly_limit, 0) = 0 OR
+           (SELECT COALESCE(SUM(uw.count), 0) FROM growth_action_usage uw
+            WHERE uw.user_id = d.user_id AND uw.account_id = d.account_id AND uw.action = 'dm_send'
+              AND uw.usage_date > (CURRENT_DATE - INTERVAL '7 days')) < p.weekly_limit
+         )
          AND (g.paused_until IS NULL OR g.paused_until <= NOW())
          AND ($2 = '' OR (
            a.run_device_id = $2
@@ -2384,6 +2439,44 @@ export async function dequeueDmTask(userId: number, machineId = '') {
       [cand.id],
     );
     await bumpActionUsage(client, userId, Number(cand.account_id), 'dm_send');
+
+    // 黑名单：命中用户 / 手机号 / 微信号 / 关键词时直接跳过并标记失败，避免重复触达
+    const pickedRow = picked.rows[0];
+    const blacklist = await loadBlacklistSet(userId);
+    let leadContact: any = null;
+    if (pickedRow?.lead_id) {
+      const leadRes = await client.query(
+        `SELECT name, profile_url, contact_phone, contact_wechat FROM growth_lead WHERE id = $1 AND user_id = $2`,
+        [pickedRow.lead_id, userId],
+      );
+      leadContact = leadRes.rows[0] || null;
+    }
+    const hitKind = blacklist.hit({
+      profileUrl: pickedRow?.lead_profile_url || leadContact?.profile_url,
+      name: pickedRow?.lead_name || leadContact?.name,
+      text: pickedRow?.content,
+      phone: leadContact?.contact_phone,
+      wechat: leadContact?.contact_wechat,
+    });
+    if (hitKind) {
+      await client.query(
+        `UPDATE growth_dm_task SET status = 'failed', error_msg = $2, updated_at = NOW() WHERE id = $1`,
+        [pickedRow.id, `命中黑名单（${hitKind}），已跳过`],
+      );
+      await client.query('COMMIT');
+      return null;
+    }
+
+    // 话术变体：同一私信配置多个版本时随机选一条，避免完全重复
+    const variants = Array.isArray(pickedRow?.content_variants)
+      ? pickedRow.content_variants.map((v: any) => String(v || '').trim()).filter(Boolean)
+      : [];
+    if (variants.length > 0) {
+      const chosen = variants[Math.floor(Math.random() * variants.length)];
+      await client.query(`UPDATE growth_dm_task SET content = $2 WHERE id = $1`, [pickedRow.id, chosen]);
+      pickedRow.content = chosen;
+    }
+
     const accountInfo = await client.query(
       `SELECT pa.account_name, pa.storage_state,
               pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
@@ -2480,6 +2573,13 @@ export async function completeDmTask(
   if (task.activation_task_id) {
     await refreshActivationTaskStatus(userId, Number(task.activation_task_id)).catch(() => {});
   }
+  await auditGrowth(
+    userId,
+    payload.status === 'sent' ? 'dm.sent' : 'dm.failed',
+    'dm_task',
+    taskId,
+    { lead_id: task.lead_id || null, account_id: task.account_id || null, error: payload.error_msg || null },
+  );
   return task;
 }
 
@@ -2979,6 +3079,25 @@ export async function reportWatchInbound(
       if (inserted.rows[0] && direction === 'in') newInbound += 1;
     }
 
+    // 留资识别：从对方消息中提取手机号 / 微信号并回填线索
+    const inboundText = (conv.messages || [])
+      .filter((m) => m?.direction !== 'out')
+      .map((m) => String(m?.content || ''))
+      .join('\n');
+    const contact = extractContactInfo(inboundText);
+    if (contact.phone || contact.wechat) {
+      const updated = await query(
+        `UPDATE growth_lead
+         SET contact_phone = COALESCE($3, contact_phone),
+             contact_wechat = COALESCE($4, contact_wechat),
+             updated_at = NOW()
+         WHERE id = $1 AND user_id = $2
+         RETURNING *`,
+        [lead.id, userId, contact.phone || null, contact.wechat || null],
+      );
+      lead = updated.rows[0] || lead;
+    }
+
     if (newInbound > 0) {
       const updated = await query(
         `UPDATE growth_lead
@@ -3153,11 +3272,15 @@ export async function createGrowthExposureTask(
       maxActions,
     ],
   );
+  await auditGrowth(userId, 'exposure.create', 'exposure_task', result.rows[0]?.id, {
+    action,
+    targetType,
+    maxActions,
+  });
   return { task: result.rows[0] };
 }
 
-export async function listGrowthExposureTasks(userId: number) {
-  const result = await query(
+export async function listGrowthExposureTasks(userId: number) {  const result = await query(
     `SELECT t.*, pa.account_name, ga.name AS agent_name,
             COUNT(r.id) FILTER (WHERE r.status = 'success')::int AS success_total,
             COUNT(r.id) FILTER (WHERE r.status = 'success' AND r.created_at::date = CURRENT_DATE)::int AS success_today,
@@ -3204,6 +3327,7 @@ export async function pauseGrowthExposureTask(userId: number, taskId: number) {
      RETURNING *`,
     [taskId, userId],
   );
+  if (result.rows[0]) await auditGrowth(userId, 'exposure.pause', 'exposure_task', taskId);
   return result.rows[0] || null;
 }
 
@@ -3215,6 +3339,7 @@ export async function resumeGrowthExposureTask(userId: number, taskId: number) {
      RETURNING *`,
     [taskId, userId],
   );
+  if (result.rows[0]) await auditGrowth(userId, 'exposure.resume', 'exposure_task', taskId);
   return result.rows[0] || null;
 }
 
@@ -3225,6 +3350,7 @@ export async function deleteGrowthExposureTask(userId: number, taskId: number) {
      RETURNING id`,
     [taskId, userId],
   );
+  if (result.rows[0]) await auditGrowth(userId, 'exposure.delete', 'exposure_task', taskId);
   return Boolean(result.rows[0]);
 }
 

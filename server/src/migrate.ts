@@ -4271,6 +4271,182 @@ export async function migrate() {
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_exposure_result_task ON growth_exposure_result(task_id, created_at DESC)`);
 
+    // v1.10 获客补强：黑名单 / 留资 / 话术变体 / 审计 / 运营计划 / 养号
+    await client.query(`ALTER TABLE growth_action_policy ADD COLUMN IF NOT EXISTS weekly_limit INTEGER DEFAULT 0`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS filters JSONB DEFAULT '{}'::jsonb`);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS require_confirm BOOLEAN DEFAULT FALSE`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(32)`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS contact_wechat VARCHAR(64)`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(32)`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS contact_wechat VARCHAR(64)`);
+    await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS content_variants JSONB DEFAULT '[]'::jsonb`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_blacklist (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        kind VARCHAR(16) NOT NULL,
+        value VARCHAR(200) NOT NULL,
+        note VARCHAR(200),
+        created_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, kind, value)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_blacklist_user ON growth_blacklist(user_id, kind)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_audit_log (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        actor VARCHAR(64) DEFAULT 'system',
+        action VARCHAR(64) NOT NULL,
+        target_type VARCHAR(32),
+        target_id VARCHAR(64),
+        detail JSONB,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_audit_user ON growth_audit_log(user_id, created_at DESC)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_plan (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        goal TEXT NOT NULL,
+        industry VARCHAR(64),
+        region VARCHAR(64),
+        raw_input TEXT,
+        status VARCHAR(16) DEFAULT 'draft',
+        source VARCHAR(16) DEFAULT 'template',
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_plan_step (
+        id SERIAL PRIMARY KEY,
+        plan_id INTEGER NOT NULL REFERENCES growth_plan(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        kind VARCHAR(24) NOT NULL,
+        title VARCHAR(200) NOT NULL,
+        config JSONB,
+        status VARCHAR(16) DEFAULT 'pending',
+        task_id INTEGER,
+        error_msg TEXT,
+        started_at TIMESTAMP,
+        finished_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_plan_user ON growth_plan(user_id, created_at DESC)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_plan_step_plan ON growth_plan_step(plan_id, seq)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_warmup_plan (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL REFERENCES platform_auth(id) ON DELETE CASCADE,
+        name VARCHAR(128) NOT NULL,
+        days INTEGER DEFAULT 7,
+        daily_like INTEGER DEFAULT 5,
+        daily_follow INTEGER DEFAULT 2,
+        keywords JSONB DEFAULT '[]'::jsonb,
+        status VARCHAR(16) DEFAULT 'active',
+        start_date DATE DEFAULT CURRENT_DATE,
+        last_task_date DATE,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_warmup_user ON growth_warmup_plan(user_id, status)`);
+
+    // v1.10 发布稳定性：账号发布间隔 / 重试上限 / 下次重试时间
+    await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS publish_interval_sec INTEGER DEFAULT 0`);
+    await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS publish_retry_max INTEGER DEFAULT 2`);
+    await client.query(`ALTER TABLE publish_record ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMP`);
+
+    // v1.10 素材去重：图库文件哈希
+    await client.query(`ALTER TABLE image_library ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_image_library_hash ON image_library(user_id, file_hash)`);
+
+    // v1.10 企微接入层（客户联系 / 欢迎语 / 群发 / 会话）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_config (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL UNIQUE,
+        corp_id VARCHAR(64),
+        agent_id VARCHAR(32),
+        secret_encrypted TEXT,
+        token VARCHAR(64),
+        aes_key_encrypted TEXT,
+        enabled BOOLEAN DEFAULT FALSE,
+        welcome_enabled BOOLEAN DEFAULT TRUE,
+        auto_tag BOOLEAN DEFAULT TRUE,
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_customer (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        external_userid VARCHAR(64) NOT NULL,
+        name VARCHAR(128),
+        avatar TEXT,
+        type INTEGER DEFAULT 1,
+        gender INTEGER DEFAULT 0,
+        corp_name VARCHAR(128),
+        follow_userid VARCHAR(64),
+        tags JSONB DEFAULT '[]'::jsonb,
+        add_way INTEGER,
+        state VARCHAR(64),
+        last_msg_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, external_userid)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_customer_user ON growth_wecom_customer(user_id, last_msg_at DESC)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_message (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        external_userid VARCHAR(64) NOT NULL,
+        direction VARCHAR(8) NOT NULL,
+        msg_type VARCHAR(16) DEFAULT 'text',
+        content TEXT,
+        msg_id VARCHAR(64),
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_msg_user ON growth_wecom_message(user_id, external_userid, created_at DESC)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_welcome_rule (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        enabled BOOLEAN DEFAULT TRUE,
+        match_type VARCHAR(16) DEFAULT 'all',
+        match_value VARCHAR(128),
+        content TEXT NOT NULL,
+        tag_ids JSONB DEFAULT '[]'::jsonb,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_group_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        content TEXT NOT NULL,
+        tag_filter JSONB DEFAULT '[]'::jsonb,
+        status VARCHAR(16) DEFAULT 'pending',
+        scheduled_at TIMESTAMP,
+        sent_count INTEGER DEFAULT 0,
+        error_msg TEXT,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+
+
     // 首次升级时把今天的已发私信/已跑采集回填到动作 usage，避免配额被重置后超发
     await client.query(`
       INSERT INTO growth_action_usage (user_id, account_id, action, usage_date, count)
