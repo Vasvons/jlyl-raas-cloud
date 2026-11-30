@@ -1358,10 +1358,11 @@ export async function updateGrowthActionPolicy(
   if (input.max_interval_sec !== undefined) {
     push('max_interval_sec', Math.max(0, Math.min(3600, Number(input.max_interval_sec) || 0)));
   }
-  if (input.active_start !== undefined && /^\d{2}:\d{2}$/.test(input.active_start)) {
+  const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (input.active_start !== undefined && timePattern.test(input.active_start)) {
     push('active_start', input.active_start);
   }
-  if (input.active_end !== undefined && /^\d{2}:\d{2}$/.test(input.active_end)) {
+  if (input.active_end !== undefined && timePattern.test(input.active_end)) {
     push('active_end', input.active_end);
   }
   if (input.failure_threshold !== undefined) {
@@ -1676,7 +1677,7 @@ export async function runGrowthActivationTask(userId: number, taskId: number) {
   const taskRes = await query(
     `SELECT t.*, pa.platform
      FROM growth_activation_task t
-     JOIN platform_auth pa ON pa.id = t.account_id
+     LEFT JOIN platform_auth pa ON pa.id = t.account_id
      WHERE t.id = $1 AND t.user_id = $2`,
     [taskId, userId],
   );
@@ -1809,7 +1810,8 @@ export async function pauseGrowthActivationTask(userId: number, taskId: number) 
   await query(
     `UPDATE growth_dm_task
      SET status = 'cancelled', updated_at = NOW()
-     WHERE user_id = $1 AND activation_task_id = $2 AND status = 'pending_approval'`,
+     WHERE user_id = $1 AND activation_task_id = $2
+       AND status IN ('pending_approval', 'approved')`,
     [userId, taskId],
   );
   return task.rows[0];

@@ -662,6 +662,13 @@ router.get('/action-policies', async (req, res) => {
 router.put('/action-policies/:action', async (req, res) => {
   try {
     const body = req.body || {};
+    const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+    if (body.active_start && !timePattern.test(String(body.active_start))) {
+      return fail(res, '生效开始时间格式应为 HH:MM');
+    }
+    if (body.active_end && !timePattern.test(String(body.active_end))) {
+      return fail(res, '生效结束时间格式应为 HH:MM');
+    }
     const policy = await updateGrowthActionPolicy(getUserId(req), String(req.params.action), {
       enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
       daily_limit: body.daily_limit === undefined ? undefined : Number(body.daily_limit),
