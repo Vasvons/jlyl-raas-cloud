@@ -580,7 +580,7 @@ export async function listComprehensiveRuns(userId: number, taskId: number) {
 }
 
 export async function listComprehensiveOptions(userId: number) {
-  const [agentsRes, accountsRes, taskRes, articleRes, welcomeRes, tagRes] = await Promise.all([
+  const [agentsRes, accountsRes, taskRes, articleRes, welcomeRes] = await Promise.all([
     query(
       `SELECT a.id, a.name, a.role, a.status,
               d.machine_id, d.device_name, d.last_heartbeat_at
@@ -619,10 +619,6 @@ export async function listComprehensiveOptions(userId: number) {
        FROM growth_wecom_welcome_rule WHERE user_id = $1 ORDER BY id ASC`,
       [userId],
     ),
-    query(
-      `SELECT id, name, group_name FROM growth_wecom_tag WHERE user_id = $1 ORDER BY id ASC`,
-      [userId],
-    ).catch(() => ({ rows: [] as any[] })),
   ]);
   return {
     agents: agentsRes.rows,
@@ -630,7 +626,8 @@ export async function listComprehensiveOptions(userId: number) {
     commentTasks: taskRes.rows,
     articles: articleRes.rows,
     welcomeRules: welcomeRes.rows,
-    wecomTags: tagRes.rows,
+    // 企微标签由桌面端按需调用 /growth/wecom/tags 获取（需已配置企微）
+    wecomTags: [],
     platforms: [
       { value: 'bjh', label: '百家号' },
       { value: 'csdn', label: 'CSDN' },
