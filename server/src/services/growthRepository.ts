@@ -102,8 +102,8 @@ export const GROWTH_ACTION_DEFS: GrowthActionDef[] = [
   {
     action: 'expose_like',
     label: '点赞留痕',
-    enabled: false,
-    daily_limit: 50,
+    enabled: true,
+    daily_limit: 30,
     min_interval_sec: 8,
     max_interval_sec: 20,
     active_start: '09:00',
@@ -114,8 +114,8 @@ export const GROWTH_ACTION_DEFS: GrowthActionDef[] = [
   {
     action: 'expose_follow',
     label: '关注留痕',
-    enabled: false,
-    daily_limit: 20,
+    enabled: true,
+    daily_limit: 10,
     min_interval_sec: 15,
     max_interval_sec: 35,
     active_start: '09:00',
@@ -126,8 +126,8 @@ export const GROWTH_ACTION_DEFS: GrowthActionDef[] = [
   {
     action: 'expose_comment',
     label: '评论区曝光',
-    enabled: false,
-    daily_limit: 20,
+    enabled: true,
+    daily_limit: 10,
     min_interval_sec: 30,
     max_interval_sec: 80,
     active_start: '09:00',
@@ -1157,8 +1157,18 @@ export async function deletePoolCommentTask(userId: number, taskId: number) {
 
 /** 所有业务员的设备、账号、任务与今日产出汇总（所有设备看到同一份数据） */
 export async function getGrowthOverview(userId: number) {
-  const [agentRows, accountRows, taskRows, doneRows, poolRes, commentRows, leadRows, dmRows] =
-    await Promise.all([
+  const [
+    agentRows,
+    accountRows,
+    taskRows,
+    doneRows,
+    poolRes,
+    commentRows,
+    leadRows,
+    dmRows,
+    exposureTaskRows,
+    exposureDoneRows,
+  ] = await Promise.all([
       query(
         `SELECT a.id, a.name, a.role, a.status,
                 d.id AS device_id, d.machine_id, d.device_name,
@@ -1217,6 +1227,22 @@ export async function getGrowthOverview(userId: number) {
          GROUP BY agent_id`,
         [userId],
       ),
+      query(
+        `SELECT agent_id, status, COUNT(*)::int AS count
+         FROM growth_exposure_task
+         WHERE user_id = $1 AND agent_id IS NOT NULL AND status IN ('pending', 'running')
+         GROUP BY agent_id, status`,
+        [userId],
+      ),
+      query(
+        `SELECT t.agent_id, COUNT(*)::int AS count
+         FROM growth_exposure_result r
+         JOIN growth_exposure_task t ON t.id = r.task_id
+         WHERE r.user_id = $1 AND r.status = 'success'
+           AND r.created_at::date = CURRENT_DATE AND t.agent_id IS NOT NULL
+         GROUP BY t.agent_id`,
+        [userId],
+      ),
     ]);
 
   const pickCount = (rows: any[], agentId: number, key = 'count') =>
@@ -1262,6 +1288,15 @@ export async function getGrowthOverview(userId: number) {
       comments_today: pickCount(commentRows.rows, a.id),
       leads_today: pickCount(leadRows.rows, a.id),
       dm_sent_today: pickCount(dmRows.rows, a.id),
+      exposure_pending: pickCount(
+        exposureTaskRows.rows.filter((r: any) => r.status === 'pending'),
+        a.id,
+      ),
+      exposure_running: pickCount(
+        exposureTaskRows.rows.filter((r: any) => r.status === 'running'),
+        a.id,
+      ),
+      exposure_today: pickCount(exposureDoneRows.rows, a.id),
     };
   });
 
@@ -1275,12 +1310,15 @@ export async function getGrowthOverview(userId: number) {
       devices: agents.filter((a: any) => a.device).length,
       dy_accounts: sum('dy_count'),
       xhs_accounts: sum('xhs_count'),
-      pending_tasks: sum('pending_tasks'),
-      running_tasks: sum('running_tasks'),
+      pending_tasks: sum('pending_tasks') + sum('exposure_pending'),
+      running_tasks: sum('running_tasks') + sum('exposure_running'),
       done_today: sum('done_today'),
       comments_today: sum('comments_today'),
       leads_today: sum('leads_today'),
       dm_sent_today: sum('dm_sent_today'),
+      exposure_pending: sum('exposure_pending'),
+      exposure_running: sum('exposure_running'),
+      exposure_today: sum('exposure_today'),
     },
   };
 }
@@ -3003,4 +3041,488 @@ export async function completeWatch(
     payload.error_msg || '',
   ).catch(() => {});
   return result.rows[0] || null;
+}
+
+/* ---------------- 公域曝光：点赞 / 关注 / 评论 ---------------- */
+
+export type GrowthExposureAction = 'like' | 'follow' | 'comment';
+
+const EXPOSURE_ACTION_SET = new Set<string>(['like', 'follow', 'comment']);
+const EXPOSURE_TARGET_SET = new Set<string>(['keyword', 'benchmark', 'video', 'live']);
+
+const EXPOSURE_POLICY_KEY: Record<GrowthExposureAction, GrowthActionKey> = {
+  like: 'expose_like',
+  follow: 'expose_follow',
+  comment: 'expose_comment',
+};
+
+const EXPOSURE_ACTION_LABEL: Record<GrowthExposureAction, string> = {
+  like: '点赞',
+  follow: '关注',
+  comment: '评论',
+};
+
+function normalizeStringList(input: any, max = 20): string[] {
+  if (!Array.isArray(input)) return [];
+  return Array.from(
+    new Set(input.map((v) => String(v || '').trim()).filter(Boolean)),
+  ).slice(0, max);
+}
+
+function isWithinExposureWindow(start?: string, end?: string): boolean {
+  if (!start || !end) return true;
+  const toMinutes = (value: string) => {
+    const [h, m] = value.split(':').map((v) => Number(v) || 0);
+    return h * 60 + m;
+  };
+  const now = new Date();
+  const shanghai = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Shanghai' }));
+  const minutes = shanghai.getHours() * 60 + shanghai.getMinutes();
+  const s = toMinutes(start);
+  const e = toMinutes(end);
+  return s <= e ? minutes >= s && minutes <= e : minutes >= s || minutes <= e;
+}
+
+export async function createGrowthExposureTask(
+  userId: number,
+  input: {
+    name: string;
+    action: string;
+    target_type: string;
+    account_id: number;
+    keyword?: string;
+    keywords?: string[];
+    benchmarks?: string[];
+    video_urls?: string[];
+    content?: string;
+    max_actions?: number;
+  },
+) {
+  const name = String(input.name || '').trim().slice(0, 128);
+  if (!name) return { error: '请填写曝光任务名称' as const };
+  const action = String(input.action || '').trim();
+  if (!EXPOSURE_ACTION_SET.has(action)) return { error: '曝光动作不支持' as const };
+  const targetType = String(input.target_type || '').trim();
+  if (!EXPOSURE_TARGET_SET.has(targetType)) return { error: '曝光目标类型不支持' as const };
+  if (!input.account_id) return { error: '请选择执行账号' as const };
+
+  const accountRes = await query(
+    `SELECT id, growth_agent_id FROM platform_auth
+     WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
+    [input.account_id, String(userId)],
+  );
+  if (!accountRes.rows[0]) return { error: '账号不存在或不属于获客模块' as const };
+
+  const keyword = String(input.keyword || '').trim().slice(0, 128);
+  const keywords = normalizeStringList([
+    ...(keyword ? [keyword] : []),
+    ...(Array.isArray(input.keywords) ? input.keywords : []),
+  ]);
+  const benchmarks = normalizeStringList(input.benchmarks);
+  const videoUrls = normalizeStringList(input.video_urls);
+  if (targetType === 'keyword' && keywords.length === 0) return { error: '请填写曝光关键词' as const };
+  if (targetType === 'benchmark' && benchmarks.length === 0) return { error: '请填写对标账号' as const };
+  if (targetType === 'video' && videoUrls.length === 0) return { error: '请填写视频链接' as const };
+  if (targetType === 'live' && keywords.length === 0) return { error: '请填写直播间关键词' as const };
+
+  if (targetType === 'live' && action !== 'comment') {
+    return { error: '直播间曝光目前仅支持评论动作' as const };
+  }
+  const content = String(input.content || '').trim().slice(0, 500);
+  if (action === 'comment' && !content) return { error: '请填写评论内容' as const };
+  const maxActions = Math.max(1, Math.min(200, Number(input.max_actions) || 10));
+
+  const result = await query(
+    `INSERT INTO growth_exposure_task
+       (user_id, name, action, target_type, keyword, keywords, benchmarks, video_urls,
+        content, account_id, agent_id, max_actions, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
+     RETURNING *`,
+    [
+      userId,
+      name,
+      action,
+      targetType,
+      keywords[0] || null,
+      JSON.stringify(keywords),
+      JSON.stringify(benchmarks),
+      JSON.stringify(videoUrls),
+      content || null,
+      input.account_id,
+      accountRes.rows[0].growth_agent_id || null,
+      maxActions,
+    ],
+  );
+  return { task: result.rows[0] };
+}
+
+export async function listGrowthExposureTasks(userId: number) {
+  const result = await query(
+    `SELECT t.*, pa.account_name, ga.name AS agent_name,
+            COUNT(r.id) FILTER (WHERE r.status = 'success')::int AS success_total,
+            COUNT(r.id) FILTER (WHERE r.status = 'success' AND r.created_at::date = CURRENT_DATE)::int AS success_today,
+            COUNT(r.id) FILTER (WHERE r.status = 'failed' AND r.created_at::date = CURRENT_DATE)::int AS failed_today
+     FROM growth_exposure_task t
+     LEFT JOIN platform_auth pa ON pa.id = t.account_id
+     LEFT JOIN growth_agent ga ON ga.id = t.agent_id
+     LEFT JOIN growth_exposure_result r ON r.task_id = t.id
+     WHERE t.user_id = $1
+     GROUP BY t.id, pa.account_name, ga.name
+     ORDER BY t.created_at DESC`,
+    [userId],
+  );
+  return result.rows;
+}
+
+export async function getGrowthExposureTaskDetail(userId: number, taskId: number) {
+  const taskRes = await query(
+    `SELECT t.*, pa.account_name, ga.name AS agent_name
+     FROM growth_exposure_task t
+     LEFT JOIN platform_auth pa ON pa.id = t.account_id
+     LEFT JOIN growth_agent ga ON ga.id = t.agent_id
+     WHERE t.id = $1 AND t.user_id = $2`,
+    [taskId, userId],
+  );
+  if (!taskRes.rows[0]) return null;
+  const resultRes = await query(
+    `SELECT id, action, target_type, target_url, target_user_name, target_user_url,
+            target_title, status, error_msg, created_at
+     FROM growth_exposure_result
+     WHERE user_id = $1 AND task_id = $2
+     ORDER BY created_at DESC
+     LIMIT 200`,
+    [userId, taskId],
+  );
+  return { task: taskRes.rows[0], results: resultRes.rows };
+}
+
+export async function pauseGrowthExposureTask(userId: number, taskId: number) {
+  const result = await query(
+    `UPDATE growth_exposure_task
+     SET status = 'paused', updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'running')
+     RETURNING *`,
+    [taskId, userId],
+  );
+  return result.rows[0] || null;
+}
+
+export async function resumeGrowthExposureTask(userId: number, taskId: number) {
+  const result = await query(
+    `UPDATE growth_exposure_task
+     SET status = 'pending', error_msg = NULL, next_run_at = NULL, updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status IN ('paused', 'failed')
+     RETURNING *`,
+    [taskId, userId],
+  );
+  return result.rows[0] || null;
+}
+
+export async function deleteGrowthExposureTask(userId: number, taskId: number) {
+  const result = await query(
+    `DELETE FROM growth_exposure_task
+     WHERE id = $1 AND user_id = $2 AND status <> 'running'
+     RETURNING id`,
+    [taskId, userId],
+  );
+  return Boolean(result.rows[0]);
+}
+
+/** 桌面端领取曝光任务（含账号登录态、代理与动作节奏） */
+export async function dequeueExposureTask(userId: number, machineId = '') {
+  if (machineId) await ensureGrowthDevice(userId, machineId);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `UPDATE growth_exposure_task
+       SET status = 'failed', error_msg = COALESCE(error_msg, '执行超时，已自动回收'), updated_at = NOW()
+       WHERE status = 'running' AND updated_at < NOW() - INTERVAL '30 minutes'`,
+    );
+    let deviceAgentId = 0;
+    if (machineId) {
+      const dev = await client.query(
+        `SELECT id, agent_id FROM growth_device
+         WHERE user_id = $1 AND machine_id = $2 AND status = 'active' FOR UPDATE`,
+        [userId, machineId],
+      );
+      if (!dev.rows[0]?.agent_id) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      deviceAgentId = Number(dev.rows[0].agent_id);
+    }
+    const candidate = await client.query(
+      `SELECT t.id, t.account_id, pa.platform,
+              p.min_interval_sec AS rhythm_min_sec, p.max_interval_sec AS rhythm_max_sec
+       FROM growth_exposure_task t
+       JOIN platform_auth pa ON pa.id = t.account_id
+       LEFT JOIN growth_action_policy p
+         ON p.user_id = t.user_id
+        AND p.action = CASE t.action
+          WHEN 'like' THEN 'expose_like'
+          WHEN 'follow' THEN 'expose_follow'
+          ELSE 'expose_comment'
+        END
+       LEFT JOIN growth_action_usage u
+         ON u.user_id = t.user_id AND u.account_id = t.account_id
+        AND u.action = CASE t.action
+          WHEN 'like' THEN 'expose_like'
+          WHEN 'follow' THEN 'expose_follow'
+          ELSE 'expose_comment'
+        END
+        AND u.usage_date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date
+       LEFT JOIN growth_account_guard g ON g.account_id = t.account_id
+       WHERE t.user_id = $1
+         AND t.status = 'pending'
+         AND (t.next_run_at IS NULL OR t.next_run_at <= NOW())
+         AND pa.platform_type = 'growth'
+         AND COALESCE(pa.health_status, 'normal') = 'normal'
+         AND COALESCE(p.enabled, TRUE)
+         AND (
+           p.active_start IS NULL OR p.active_end IS NULL OR
+           CASE WHEN p.active_start <= p.active_end
+             THEN (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::time BETWEEN p.active_start::time AND p.active_end::time
+             ELSE ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::time >= p.active_start::time OR (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::time <= p.active_end::time)
+           END
+         )
+         AND COALESCE(u.count, 0) < COALESCE(p.daily_limit, 20)
+         AND (g.paused_until IS NULL OR g.paused_until <= NOW())
+         AND ($2 = '' OR (
+           pa.run_device_id = $2
+           AND pa.growth_agent_id = $3
+           AND (t.agent_id = $3 OR t.agent_id IS NULL)
+         ))
+         AND ($2 = '' OR pa.lease_device_id IS NULL OR pa.lease_device_id = $2 OR pa.lease_expires_at < NOW())
+       ORDER BY t.created_at ASC
+       LIMIT 1
+       FOR UPDATE OF t SKIP LOCKED`,
+      [userId, machineId, deviceAgentId],
+    );
+    const cand = candidate.rows[0];
+    if (!cand) {
+      await client.query('COMMIT');
+      return null;
+    }
+    if (
+      cand.account_id &&
+      !(await claimAccountForDevice(client, userId, Number(cand.account_id), machineId))
+    ) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    const picked = await client.query(
+      `UPDATE growth_exposure_task
+       SET status = 'running', claimed_at = NOW(), last_run_at = NOW(), error_msg = NULL, updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [cand.id],
+    );
+    const accountInfo = await client.query(
+      `SELECT pa.account_name, pa.storage_state,
+              pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
+       FROM platform_auth pa
+       LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+       WHERE pa.id = $1`,
+      [cand.account_id],
+    );
+    const doneRes = await client.query(
+      `SELECT DISTINCT target_url FROM growth_exposure_result
+       WHERE task_id = $1 AND status = 'success' AND target_url IS NOT NULL`,
+      [cand.id],
+    );
+    await client.query('COMMIT');
+    const row = { ...picked.rows[0], ...(accountInfo.rows[0] || {}) };
+    if (!row) return null;
+    let proxy = null;
+    if (row.proxy_endpoint) {
+      let password = row.proxy_password || '';
+      try { password = decrypt(password); } catch { /* 兼容明文存量数据 */ }
+      proxy = { endpoint: row.proxy_endpoint, username: row.proxy_username || '', password };
+    }
+    delete row.proxy_password;
+    return {
+      ...row,
+      account_proxy: proxy,
+      exclude_urls: doneRes.rows.map((r: any) => r.target_url).filter(Boolean),
+      rhythm_min_sec: Number(cand.rhythm_min_sec) || 0,
+      rhythm_max_sec: Number(cand.rhythm_max_sec) || 0,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** 每个曝光动作执行前向云端申请配额（通过后 usage +1） */
+export async function claimGrowthExposureAction(userId: number, taskId: number, actionInput?: string) {
+  const taskRes = await query(
+    `SELECT * FROM growth_exposure_task WHERE id = $1 AND user_id = $2`,
+    [taskId, userId],
+  );
+  const task = taskRes.rows[0];
+  if (!task) return { allowed: false as const, reason: '曝光任务不存在' };
+  if (task.status !== 'running') return { allowed: false as const, reason: '任务未处于执行中' };
+  if (!task.account_id) return { allowed: false as const, reason: '任务缺少执行账号' };
+  if (actionInput && String(actionInput) !== String(task.action)) {
+    return { allowed: false as const, reason: '动作与任务配置不一致' };
+  }
+  const action = String(task.action) as GrowthExposureAction;
+  const policyKey = EXPOSURE_POLICY_KEY[action];
+  if (!policyKey) return { allowed: false as const, reason: '曝光动作不支持' };
+
+  const accountRes = await query(
+    `SELECT health_status FROM platform_auth
+     WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
+    [task.account_id, String(userId)],
+  );
+  if (!accountRes.rows[0]) return { allowed: false as const, reason: '执行账号不存在' };
+  if ((accountRes.rows[0].health_status || 'normal') !== 'normal') {
+    return { allowed: false as const, reason: '账号健康度异常，已停止执行' };
+  }
+
+  const guardRes = await query(
+    `SELECT 1 FROM growth_account_guard
+     WHERE account_id = $1 AND paused_until IS NOT NULL AND paused_until > NOW()
+     LIMIT 1`,
+    [task.account_id],
+  );
+  if (guardRes.rows[0]) return { allowed: false as const, reason: '账号风控暂停中，请先人工恢复' };
+
+  const policyRes = await query(
+    `SELECT * FROM growth_action_policy WHERE user_id = $1 AND action = $2`,
+    [userId, policyKey],
+  );
+  const def = GROWTH_ACTION_DEFS.find((d) => d.action === policyKey);
+  const policy = policyRes.rows[0];
+  const enabled = policy ? policy.enabled !== false : def?.enabled !== false;
+  if (!enabled) {
+    return { allowed: false as const, reason: `「${EXPOSURE_ACTION_LABEL[action]}」动作未启用，请到模块设置启用` };
+  }
+  const start = policy?.active_start || def?.active_start;
+  const end = policy?.active_end || def?.active_end;
+  if (!isWithinExposureWindow(start, end)) {
+    return { allowed: false as const, reason: '当前不在生效时段，任务将在时段内自动继续' };
+  }
+  const limit = Math.max(1, Number(policy?.daily_limit ?? def?.daily_limit ?? 20));
+  const usageRes = await query(
+    `SELECT count FROM growth_action_usage
+     WHERE user_id = $1 AND account_id = $2 AND action = $3
+       AND usage_date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date`,
+    [userId, task.account_id, policyKey],
+  );
+  const used = Number(usageRes.rows[0]?.count || 0);
+  if (used >= limit) {
+    return {
+      allowed: false as const,
+      reason: `今日「${EXPOSURE_ACTION_LABEL[action]}」额度已用完（${used}/${limit}）`,
+      used,
+      limit,
+    };
+  }
+  await query(
+    `INSERT INTO growth_action_usage (user_id, account_id, action, usage_date, count)
+     VALUES ($1, $2, $3, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date, 1)
+     ON CONFLICT (user_id, account_id, action, usage_date)
+     DO UPDATE SET count = growth_action_usage.count + 1, updated_at = NOW()`,
+    [userId, task.account_id, policyKey],
+  );
+  return { allowed: true as const, used: used + 1, limit, remaining: Math.max(0, limit - used - 1) };
+}
+
+export async function completeGrowthExposureTask(
+  userId: number,
+  taskId: number,
+  payload: {
+    status?: 'done' | 'failed' | 'paused' | 'partial';
+    error_msg?: string;
+    results?: Array<{
+      action?: string;
+      target_url?: string;
+      target_user_name?: string;
+      target_user_url?: string;
+      target_title?: string;
+      status?: 'success' | 'failed' | 'skipped';
+      error_msg?: string;
+    }>;
+  },
+) {
+  const taskRes = await query(
+    `SELECT * FROM growth_exposure_task WHERE id = $1 AND user_id = $2`,
+    [taskId, userId],
+  );
+  const task = taskRes.rows[0];
+  if (!task) return null;
+
+  const results = Array.isArray(payload.results) ? payload.results.slice(0, 300) : [];
+  let successCount = 0;
+  let failedCount = 0;
+  for (const item of results) {
+    const status = item.status === 'failed' ? 'failed' : item.status === 'skipped' ? 'skipped' : 'success';
+    if (status === 'success') successCount += 1;
+    if (status === 'failed') failedCount += 1;
+    await query(
+      `INSERT INTO growth_exposure_result
+         (user_id, task_id, account_id, action, target_type, target_url,
+          target_user_name, target_user_url, target_title, status, error_msg)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        userId,
+        taskId,
+        task.account_id,
+        String(item.action || task.action),
+        task.target_type,
+        String(item.target_url || '').slice(0, 1000),
+        String(item.target_user_name || '').slice(0, 128),
+        String(item.target_user_url || '').slice(0, 1000),
+        String(item.target_title || '').slice(0, 500),
+        status,
+        String(item.error_msg || '').slice(0, 500) || null,
+      ],
+    );
+  }
+
+  const requested =
+    payload.status === 'failed'
+      ? 'failed'
+      : payload.status === 'paused'
+        ? 'paused'
+        : payload.status === 'partial'
+          ? 'pending'
+          : 'done';
+  const errorMsg = String(payload.error_msg || '').slice(0, 500) || null;
+  const updated = await query(
+    `UPDATE growth_exposure_task
+     SET done_count = done_count + $3,
+         failed_count = failed_count + $4,
+         status = CASE WHEN status = 'running' THEN $5 ELSE status END,
+         error_msg = CASE WHEN status = 'running' THEN $6 ELSE error_msg END,
+         next_run_at = CASE WHEN status = 'running' AND $5 = 'pending'
+           THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
+         updated_at = NOW()
+     WHERE id = $1 AND user_id = $2
+     RETURNING *`,
+    [taskId, userId, successCount, failedCount, requested, errorMsg],
+  );
+
+  if (task.account_id) {
+    const policyKey = EXPOSURE_POLICY_KEY[String(task.action) as GrowthExposureAction];
+    if (policyKey) {
+      if (successCount > 0) {
+        await reportGrowthAccountGuard(userId, Number(task.account_id), policyKey, true).catch(() => {});
+      }
+      for (const item of results.filter((r) => r.status === 'failed')) {
+        await reportGrowthAccountGuard(
+          userId,
+          Number(task.account_id),
+          policyKey,
+          false,
+          String(item.error_msg || '曝光动作失败'),
+        ).catch(() => {});
+      }
+    }
+  }
+  return updated.rows[0] || task;
 }

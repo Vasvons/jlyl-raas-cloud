@@ -60,6 +60,15 @@ import {
   getGrowthActivationTaskDetail,
   approveGrowthActivationDms,
   pauseGrowthActivationTask,
+  createGrowthExposureTask,
+  listGrowthExposureTasks,
+  getGrowthExposureTaskDetail,
+  pauseGrowthExposureTask,
+  resumeGrowthExposureTask,
+  deleteGrowthExposureTask,
+  dequeueExposureTask,
+  claimGrowthExposureAction,
+  completeGrowthExposureTask,
 } from '../services/growthRepository';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -838,6 +847,122 @@ router.post('/activation-tasks/:id/pause', async (req, res) => {
   try {
     const task = await pauseGrowthActivationTask(getUserId(req), Number(req.params.id));
     if (!task) return fail(res, '激活任务不存在', 404);
+    res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 公域曝光：点赞 / 关注 / 评论 ---------------- */
+
+router.get('/exposure-tasks', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthExposureTasks(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/exposure-tasks', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await createGrowthExposureTask(getUserId(req), {
+      name: String(body.name || ''),
+      action: String(body.action || ''),
+      target_type: String(body.target_type || ''),
+      account_id: Number(body.account_id || 0),
+      keyword: body.keyword ? String(body.keyword) : undefined,
+      keywords: Array.isArray(body.keywords) ? body.keywords.map((v: any) => String(v)) : undefined,
+      benchmarks: Array.isArray(body.benchmarks) ? body.benchmarks.map((v: any) => String(v)) : undefined,
+      video_urls: Array.isArray(body.video_urls) ? body.video_urls.map((v: any) => String(v)) : undefined,
+      content: body.content ? String(body.content) : undefined,
+      max_actions: body.max_actions === undefined ? undefined : Number(body.max_actions),
+    });
+    if ('error' in result) return fail(res, String(result.error || '创建失败'));
+    res.json({ code: 200, data: result.task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/exposure-tasks/:id', async (req, res) => {
+  try {
+    const data = await getGrowthExposureTaskDetail(getUserId(req), Number(req.params.id));
+    if (!data) return fail(res, '曝光任务不存在', 404);
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/exposure-tasks/:id/pause', async (req, res) => {
+  try {
+    const task = await pauseGrowthExposureTask(getUserId(req), Number(req.params.id));
+    if (!task) return fail(res, '任务不存在或当前状态不可暂停', 404);
+    res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/exposure-tasks/:id/resume', async (req, res) => {
+  try {
+    const task = await resumeGrowthExposureTask(getUserId(req), Number(req.params.id));
+    if (!task) return fail(res, '任务不存在或当前状态不可继续', 404);
+    res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.delete('/exposure-tasks/:id', async (req, res) => {
+  try {
+    const ok = await deleteGrowthExposureTask(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '任务不存在或执行中不可删除', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/worker/exposure-task', async (req, res) => {
+  try {
+    const task = await dequeueExposureTask(getUserId(req), getMachineId(req));
+    res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/worker/exposure-task/:id/action', async (req, res) => {
+  try {
+    const result = await claimGrowthExposureAction(
+      getUserId(req),
+      Number(req.params.id),
+      req.body?.action ? String(req.body.action) : undefined,
+    );
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/worker/exposure-task/:id/result', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const task = await completeGrowthExposureTask(getUserId(req), Number(req.params.id), {
+      status:
+        body.status === 'failed'
+          ? 'failed'
+          : body.status === 'paused'
+            ? 'paused'
+            : body.status === 'partial'
+              ? 'partial'
+              : 'done',
+      error_msg: body.error_msg ? String(body.error_msg) : undefined,
+      results: Array.isArray(body.results) ? body.results : undefined,
+    });
+    if (!task) return fail(res, '曝光任务不存在', 404);
     res.json({ code: 200, data: task });
   } catch (err: any) {
     fail(res, err.message, 500);

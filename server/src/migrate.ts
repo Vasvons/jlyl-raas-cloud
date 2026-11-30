@@ -4223,6 +4223,54 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS activation_task_id INTEGER REFERENCES growth_activation_task(id) ON DELETE SET NULL`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_dm_activation ON growth_dm_task(activation_task_id, status)`);
 
+    // 公域曝光：点赞 / 关注 / 评论，按任务下发账号执行
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_exposure_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        action VARCHAR(24) NOT NULL,
+        target_type VARCHAR(24) NOT NULL,
+        keyword VARCHAR(128),
+        keywords JSONB DEFAULT '[]'::jsonb,
+        benchmarks JSONB DEFAULT '[]'::jsonb,
+        video_urls JSONB DEFAULT '[]'::jsonb,
+        content TEXT,
+        account_id INTEGER REFERENCES platform_auth(id) ON DELETE SET NULL,
+        agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL,
+        max_actions INTEGER DEFAULT 10,
+        status VARCHAR(16) DEFAULT 'pending',
+        claimed_at TIMESTAMP,
+        last_run_at TIMESTAMP,
+        next_run_at TIMESTAMP,
+        error_msg TEXT,
+        done_count INTEGER DEFAULT 0,
+        failed_count INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_exposure_task_user ON growth_exposure_task(user_id, status, created_at DESC)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_exposure_task_account ON growth_exposure_task(account_id, status)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_exposure_result (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        task_id INTEGER NOT NULL REFERENCES growth_exposure_task(id) ON DELETE CASCADE,
+        account_id INTEGER REFERENCES platform_auth(id) ON DELETE SET NULL,
+        action VARCHAR(24) NOT NULL,
+        target_type VARCHAR(24),
+        target_url TEXT,
+        target_user_name VARCHAR(128),
+        target_user_url TEXT,
+        target_title TEXT,
+        status VARCHAR(16) DEFAULT 'success',
+        error_msg TEXT,
+        created_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_exposure_result_task ON growth_exposure_result(task_id, created_at DESC)`);
+
     // 首次升级时把今天的已发私信/已跑采集回填到动作 usage，避免配额被重置后超发
     await client.query(`
       INSERT INTO growth_action_usage (user_id, account_id, action, usage_date, count)
@@ -4255,7 +4303,7 @@ export async function migrate() {
         AND pa.growth_agent_id IS NOT NULL
     `);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation）');
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {
