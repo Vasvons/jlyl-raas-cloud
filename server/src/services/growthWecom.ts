@@ -736,13 +736,19 @@ export async function refreshMomentTask(userId: number, id: number) {
   });
   const statusCode = Number(result.status) || 0;
   const sendList = Array.isArray(result.send_list) ? result.send_list : [];
+  // send_list 通常按成员返回，external_contact_list 才是可见客户明细；两者都兼容
+  let visible = 0;
+  for (const item of sendList) {
+    if (Array.isArray(item?.external_contact_list)) visible += item.external_contact_list.length;
+  }
+  const count = visible > 0 ? visible : sendList.length;
   const status = statusCode === 2 ? 'sent' : statusCode === 1 ? 'processing' : 'pending';
   const updated = await query(
     `UPDATE growth_wecom_moment_task SET status=$3, sent_count=$4, updated_at=NOW()
      WHERE id=$1 AND user_id=$2 RETURNING *`,
-    [id, userId, status, sendList.length],
+    [id, userId, status, count],
   );
-  return { task: updated.rows[0], send_count: sendList.length };
+  return { task: updated.rows[0], send_count: count };
 }
 
 /* ---------------- 概览 ---------------- */
