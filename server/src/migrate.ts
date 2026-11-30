@@ -4137,6 +4137,114 @@ export async function migrate() {
         )
     `);
 
+    // ============ v1.8 可控运营：动作配额 / 账号熔断 / 线索标签 / 激活任务 ============
+    // 动作级配额：同一个账号在不同动作（采集/私信/值守/激活）上分别限额
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_action_policy (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        action VARCHAR(32) NOT NULL,
+        enabled BOOLEAN DEFAULT TRUE,
+        daily_limit INTEGER DEFAULT 20,
+        min_interval_sec INTEGER DEFAULT 0,
+        max_interval_sec INTEGER DEFAULT 0,
+        active_start VARCHAR(5) DEFAULT '09:00',
+        active_end VARCHAR(5) DEFAULT '22:00',
+        failure_threshold INTEGER DEFAULT 3,
+        cooldown_minutes INTEGER DEFAULT 60,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, action)
+      )
+    `);
+    // 动作用量：按账号 + 动作 + 日期累计，用于配额判断与看板展示
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_action_usage (
+        id BIGSERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL REFERENCES platform_auth(id) ON DELETE CASCADE,
+        action VARCHAR(32) NOT NULL,
+        usage_date DATE DEFAULT CURRENT_DATE,
+        count INTEGER DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, account_id, action, usage_date)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_action_usage_date ON growth_action_usage(user_id, usage_date, action)`);
+    // 账号熔断：连续失败/验证码达到阈值后暂停，人工恢复
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_account_guard (
+        account_id INTEGER PRIMARY KEY REFERENCES platform_auth(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL,
+        consecutive_failures INTEGER DEFAULT 0,
+        paused_until TIMESTAMP,
+        pause_reason TEXT,
+        last_error TEXT,
+        last_failure_at TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+
+    // 线索标签 / 来源 / 激活字段
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS tags JSONB DEFAULT '[]'::jsonb`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS source_type VARCHAR(24)`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS source_keyword VARCHAR(128)`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS source_task_id INTEGER`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS last_inbound_at TIMESTAMP`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS activated_at TIMESTAMP`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS next_follow_at TIMESTAMP`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_lead_tags ON growth_lead USING GIN (tags)`);
+    await client.query(`
+      UPDATE growth_lead
+      SET source_type = CASE
+        WHEN comment_id IS NOT NULL THEN 'comment'
+        ELSE 'dm'
+      END
+      WHERE source_type IS NULL
+    `);
+
+    // 激活任务：按标签/阶段/静默天数筛选线索，批量生成待确认私信
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_activation_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        account_id INTEGER REFERENCES platform_auth(id) ON DELETE SET NULL,
+        agent_id INTEGER REFERENCES growth_agent(id) ON DELETE SET NULL,
+        filter JSONB DEFAULT '{}'::jsonb,
+        content_template TEXT NOT NULL,
+        status VARCHAR(16) DEFAULT 'draft',
+        total INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_activation_user ON growth_activation_task(user_id, status, created_at DESC)`);
+    await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS activation_task_id INTEGER REFERENCES growth_activation_task(id) ON DELETE SET NULL`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_dm_activation ON growth_dm_task(activation_task_id, status)`);
+
+    // 首次升级时把今天的已发私信/已跑采集回填到动作 usage，避免配额被重置后超发
+    await client.query(`
+      INSERT INTO growth_action_usage (user_id, account_id, action, usage_date, count)
+      SELECT user_id, account_id, 'dm_send', sent_at::date, COUNT(*)::int
+      FROM growth_dm_task
+      WHERE status = 'sent' AND sent_at IS NOT NULL AND account_id IS NOT NULL
+        AND sent_at::date = CURRENT_DATE
+      GROUP BY user_id, account_id, sent_at::date
+      ON CONFLICT (user_id, account_id, action, usage_date)
+      DO UPDATE SET count = GREATEST(growth_action_usage.count, EXCLUDED.count), updated_at = NOW()
+    `);
+    await client.query(`
+      INSERT INTO growth_action_usage (user_id, account_id, action, usage_date, count)
+      SELECT user_id, account_id, 'comment_collect', last_run_at::date, COUNT(*)::int
+      FROM growth_comment_task
+      WHERE status = 'done' AND last_run_at IS NOT NULL AND account_id IS NOT NULL
+        AND last_run_at::date = CURRENT_DATE
+      GROUP BY user_id, account_id, last_run_at::date
+      ON CONFLICT (user_id, account_id, action, usage_date)
+      DO UPDATE SET count = GREATEST(growth_action_usage.count, EXCLUDED.count), updated_at = NOW()
+    `);
+
     // 历史线索回填业务员归属（仅补 NULL，不覆盖已有记录）
     await client.query(`
       UPDATE growth_lead l
@@ -4147,7 +4255,7 @@ export async function migrate() {
         AND pa.growth_agent_id IS NOT NULL
     `);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent / device）');
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

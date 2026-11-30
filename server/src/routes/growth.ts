@@ -48,6 +48,18 @@ import {
   listGrowthDevices,
   updateGrowthDevice,
   bindAccountDevice,
+  listGrowthActionPolicies,
+  updateGrowthActionPolicy,
+  getGrowthActionControl,
+  resumeGrowthAccountGuard,
+  listGrowthLeadTags,
+  previewGrowthActivation,
+  createGrowthActivationTask,
+  runGrowthActivationTask,
+  listGrowthActivationTasks,
+  getGrowthActivationTaskDetail,
+  approveGrowthActivationDms,
+  pauseGrowthActivationTask,
 } from '../services/growthRepository';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -629,17 +641,76 @@ router.post('/worker/dm-task/:id/result', async (req, res) => {
   }
 });
 
+/* ---------------- 可控运营：动作配额 / 账号熔断 ---------------- */
+
+router.get('/action-control', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await getGrowthActionControl(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/action-policies', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthActionPolicies(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/action-policies/:action', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const policy = await updateGrowthActionPolicy(getUserId(req), String(req.params.action), {
+      enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
+      daily_limit: body.daily_limit === undefined ? undefined : Number(body.daily_limit),
+      min_interval_sec: body.min_interval_sec === undefined ? undefined : Number(body.min_interval_sec),
+      max_interval_sec: body.max_interval_sec === undefined ? undefined : Number(body.max_interval_sec),
+      active_start: body.active_start ? String(body.active_start) : undefined,
+      active_end: body.active_end ? String(body.active_end) : undefined,
+      failure_threshold: body.failure_threshold === undefined ? undefined : Number(body.failure_threshold),
+      cooldown_minutes: body.cooldown_minutes === undefined ? undefined : Number(body.cooldown_minutes),
+    });
+    if (!policy) return fail(res, '动作类型不支持', 404);
+    res.json({ code: 200, data: policy });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/accounts/:id/guard/resume', async (req, res) => {
+  try {
+    const guard = await resumeGrowthAccountGuard(getUserId(req), Number(req.params.id));
+    if (!guard) return fail(res, '该账号没有熔断记录', 404);
+    res.json({ code: 200, data: guard });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
 /* ---------------- 值守：线索 / 聊天记录 ---------------- */
 
 router.get('/leads', async (req, res) => {
   try {
+    const tagsRaw = req.query.tags ? String(req.query.tags) : '';
     const list = await listGrowthLeads(getUserId(req), {
       accountId: req.query.accountId ? Number(req.query.accountId) : undefined,
       agentId: req.query.agentId ? Number(req.query.agentId) : undefined,
       stage: req.query.stage ? String(req.query.stage) : undefined,
+      tags: tagsRaw ? tagsRaw.split(',').map((t) => t.trim()).filter(Boolean) : undefined,
+      sourceType: req.query.sourceType ? String(req.query.sourceType) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
     });
     res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/lead-tags', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthLeadTags(getUserId(req)) });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -657,10 +728,12 @@ router.get('/leads/:id/messages', async (req, res) => {
 
 router.put('/leads/:id', async (req, res) => {
   try {
-    const { auto_reply, stage } = req.body || {};
+    const { auto_reply, stage, tags, next_follow_at } = req.body || {};
     const lead = await updateGrowthLead(getUserId(req), Number(req.params.id), {
       auto_reply: auto_reply === undefined ? undefined : Boolean(auto_reply),
       stage: stage ? String(stage) : undefined,
+      tags: Array.isArray(tags) ? tags.map((t: any) => String(t)) : undefined,
+      next_follow_at: next_follow_at === undefined ? undefined : (next_follow_at || null),
     });
     if (!lead) return fail(res, '线索不存在或没有可更新字段', 404);
     res.json({ code: 200, data: lead });
@@ -675,6 +748,90 @@ router.post('/leads/:id/reply', async (req, res) => {
     const result = await createLeadReplyTask(getUserId(req), Number(req.params.id), String(content || ''));
     if ('error' in result) return fail(res, String(result.error || '回复失败'));
     res.json({ code: 200, data: result.task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 线索激活任务 ---------------- */
+
+router.post('/activation-tasks/preview', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body.account_id) return fail(res, '请选择执行账号');
+    const data = await previewGrowthActivation(getUserId(req), {
+      account_id: Number(body.account_id),
+      stages: Array.isArray(body.stages) ? body.stages.map((s: any) => String(s)) : undefined,
+      tags: Array.isArray(body.tags) ? body.tags.map((t: any) => String(t)) : undefined,
+      inactive_days: body.inactive_days === undefined ? undefined : Number(body.inactive_days),
+    });
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/activation-tasks', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthActivationTasks(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/activation-tasks', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body.account_id) return fail(res, '请选择执行账号');
+    const result = await createGrowthActivationTask(getUserId(req), {
+      account_id: Number(body.account_id),
+      name: String(body.name || ''),
+      content_template: String(body.content_template || ''),
+      stages: Array.isArray(body.stages) ? body.stages.map((s: any) => String(s)) : undefined,
+      tags: Array.isArray(body.tags) ? body.tags.map((t: any) => String(t)) : undefined,
+      inactive_days: body.inactive_days === undefined ? undefined : Number(body.inactive_days),
+    });
+    if ('error' in result) return fail(res, String(result.error || '创建失败'));
+    res.json({ code: 200, data: result.task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/activation-tasks/:id', async (req, res) => {
+  try {
+    const data = await getGrowthActivationTaskDetail(getUserId(req), Number(req.params.id));
+    if (!data) return fail(res, '激活任务不存在', 404);
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/activation-tasks/:id/run', async (req, res) => {
+  try {
+    const result = await runGrowthActivationTask(getUserId(req), Number(req.params.id));
+    if ('error' in result) return fail(res, String(result.error || '执行失败'));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/activation-tasks/:id/approve', async (req, res) => {
+  try {
+    const result = await approveGrowthActivationDms(getUserId(req), Number(req.params.id));
+    res.json({ code: 200, data: result });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/activation-tasks/:id/pause', async (req, res) => {
+  try {
+    const task = await pauseGrowthActivationTask(getUserId(req), Number(req.params.id));
+    if (!task) return fail(res, '激活任务不存在', 404);
+    res.json({ code: 200, data: task });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
