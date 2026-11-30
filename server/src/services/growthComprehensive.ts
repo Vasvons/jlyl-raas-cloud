@@ -12,11 +12,7 @@
 import crypto from 'crypto';
 import { pool, query } from '../db';
 import { createPublishTask } from '../repository';
-import {
-  claimCommentTask,
-  createGrowthExposureTask,
-  updateWatchState,
-} from './growthRepository';
+import { claimCommentTask, createGrowthExposureTask } from './growthRepository';
 import { createGroupTask, createMomentTask } from './growthWecom';
 
 export type NodeType = 'single' | 'loop' | 'trigger';
@@ -385,8 +381,19 @@ async function executeStage(userId: number, node: any) {
     const interval = Math.max(3, Math.min(180, Number(config.interval_minutes) || 10));
     const updated: number[] = [];
     for (const accountId of accountIds) {
-      const state = await updateWatchState(userId, accountId, { enabled: true, interval_minutes: interval });
-      if (!state) throw new Error(`账号 #${accountId} 值守配置不存在`);
+      // 账号可能还没有值守记录，直接 upsert，避免综合任务因缺行失败
+      const upserted = await query(
+        `INSERT INTO growth_watch_state (account_id, user_id, enabled, interval_minutes, status, updated_at)
+         SELECT pa.id, $1, TRUE, $3, 'idle', NOW()
+         FROM platform_auth pa
+         WHERE pa.id = $2 AND pa.user_id = $1::text AND pa.platform_type = 'growth'
+         ON CONFLICT (account_id) DO UPDATE SET
+           enabled = TRUE, interval_minutes = EXCLUDED.interval_minutes,
+           status = 'idle', error_msg = NULL, updated_at = NOW()
+         RETURNING account_id`,
+        [userId, accountId, interval],
+      );
+      if (!upserted.rows[0]) throw new Error(`账号 #${accountId} 不存在或不属于当前用户`);
       updated.push(accountId);
     }
     if (config.welcome_rule_id) {
