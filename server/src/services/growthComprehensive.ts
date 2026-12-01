@@ -12,7 +12,7 @@
  */
 import crypto from 'crypto';
 import { pool, query } from '../db';
-import { claimCommentTask, createGrowthExposureTask } from './growthRepository';
+import { claimCommentTask, createCommentTask, createGrowthExposureTask } from './growthRepository';
 import { createGroupTask, createMomentTask } from './growthWecom';
 
 export type NodeType = 'single' | 'loop' | 'trigger';
@@ -413,8 +413,10 @@ async function createContentTaskForNode(userId: number, node: any, config: any) 
   if (!name) throw new Error('内容生产节点未填写任务名称');
   const mode = CONTENT_MODES.has(String(config?.mode)) ? String(config.mode) : 'oneclick';
   const plannedOutputs = Math.max(1, Math.min(100, Number(config?.planned_outputs) || 5));
+  const requirements = String(config?.requirements || '').trim().slice(0, 2000);
   const detail = {
     script: config?.script ? String(config.script).slice(0, 5000) : undefined,
+    requirements: requirements || undefined,
     from_comprehensive_node: Number(node.id) || undefined,
   };
   const result = await query(
@@ -432,6 +434,27 @@ async function createContentTaskForNode(userId: number, node: any, config: any) 
     ],
   );
   return result.rows[0];
+}
+
+/** 解析节点排期时间：datetime-local 按上海时区解释；带时区的 ISO 直接使用 */
+function parseScheduledAt(raw: any): Date | null {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(text)) {
+    const parsed = new Date(text);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(text);
+  if (!m) return null;
+  const ts = Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4]),
+    Number(m[5]),
+    Number(m[6] || 0),
+  ) - 8 * 3600_000;
+  return new Date(ts);
 }
 
 /** 矩阵发布节点：只允许引用内容生产已产出的内容 */
@@ -457,6 +480,46 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
   if (contentTaskIds.length === 0) throw new Error('矩阵发布节点未选择内容生产产物');
   if (platforms.length === 0) throw new Error('矩阵发布节点未选择发布平台');
 
+  // v2.17.31：节点内可直接指定发布账号（不选则按平台各生成一条任务）
+  const accountIds: number[] = Array.isArray(config?.account_ids)
+    ? Array.from(
+        new Set<number>(
+          config.account_ids
+            .map((v: any) => Number(v))
+            .filter((v: number) => Number.isFinite(v) && v > 0),
+        ),
+      )
+    : [];
+  let accountRows: any[] = [];
+  if (accountIds.length > 0) {
+    const accountRes = await query(
+      `SELECT id, platform, growth_agent_id FROM platform_auth
+       WHERE user_id = $1::text AND platform_type = 'growth' AND id = ANY($2::int[])`,
+      [String(userId), accountIds],
+    );
+    accountRows = accountRes.rows.filter(
+      (row: any) => platforms.includes(String(row.platform)) && MATRIX_PLATFORM_SET.has(String(row.platform)),
+    );
+    if (accountRows.length === 0) {
+      throw new Error('矩阵发布节点选择的账号与发布平台不匹配，请重新选择账号');
+    }
+  }
+
+  const rawMode = String(config?.schedule_mode || 'now');
+  const scheduleMode = ['now', 'time', 'interval'].includes(rawMode) ? rawMode : 'now';
+  let scheduledAt: Date | null = null;
+  if (scheduleMode === 'time') {
+    const parsed = parseScheduledAt(config?.scheduled_at);
+    if (!parsed) {
+      throw new Error('矩阵发布节点未填写有效的发布时间');
+    }
+    scheduledAt = parsed;
+  }
+  const intervalMinutes =
+    scheduleMode === 'interval'
+      ? Math.max(1, Math.min(1440, Number(config?.interval_minutes) || 30))
+      : null;
+
   const result = await query(
     `SELECT id, name, outputs FROM growth_content_task
      WHERE user_id = $1 AND id = ANY($2::int[])`,
@@ -472,24 +535,149 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
     throw new Error(`内容「${notReady.map((row) => row.name).join('、')}」还没有产出，请先在本机「内容生产」完成渲染`);
   }
 
-  const created: Array<{ content_task_id: number; platform: string; publish_task_id: number }> = [];
-  for (const contentTaskId of contentTaskIds) {
-    for (const platform of platforms) {
-      const inserted = await query(
-        `INSERT INTO growth_publish_task
-           (user_id, content_task_id, platform, status, source, comprehensive_node_id)
-         VALUES ($1,$2,$3,'pending','comprehensive',$4)
-         RETURNING id`,
-        [userId, contentTaskId, platform, Number(node.id) || null],
-      );
-      created.push({
-        content_task_id: contentTaskId,
+  const created: Array<{
+    content_task_id: number;
+    platform: string;
+    publish_task_id: number;
+    account_id?: number;
+  }> = [];
+
+  const insertTask = async (contentTaskId: number, platform: string, account?: any) => {
+    const inserted = await query(
+      `INSERT INTO growth_publish_task
+         (user_id, content_task_id, platform, status, source, comprehensive_node_id,
+          account_id, agent_id, schedule_mode, scheduled_at, interval_minutes)
+       VALUES ($1,$2,$3,'pending','comprehensive',$4,$5,$6,$7,$8,$9)
+       RETURNING id`,
+      [
+        userId,
+        contentTaskId,
         platform,
-        publish_task_id: Number(inserted.rows[0].id),
-      });
+        Number(node.id) || null,
+        account ? Number(account.id) : null,
+        account?.growth_agent_id ? Number(account.growth_agent_id) : null,
+        scheduleMode,
+        scheduledAt ? scheduledAt.toISOString() : null,
+        intervalMinutes,
+      ],
+    );
+    created.push({
+      content_task_id: contentTaskId,
+      platform,
+      publish_task_id: Number(inserted.rows[0].id),
+      ...(account ? { account_id: Number(account.id) } : {}),
+    });
+  };
+
+  for (const contentTaskId of contentTaskIds) {
+    if (accountRows.length > 0) {
+      for (const account of accountRows) {
+        await insertTask(contentTaskId, String(account.platform), account);
+      }
+    } else {
+      for (const platform of platforms) {
+        await insertTask(contentTaskId, platform);
+      }
     }
   }
   return created;
+}
+
+/* ---------------- 评论截流节点：节点内配置或复用模板 ---------------- */
+
+function stringList(value: any): string[] {
+  if (!Array.isArray(value)) return [];
+  return Array.from(new Set(value.map((v) => String(v).trim()).filter(Boolean))).slice(0, 50);
+}
+
+function stringValue(value: any, max = 500): string {
+  return String(value || '').trim().slice(0, max);
+}
+
+/** 评论节点内联配置签名：配置变化时重新生成任务，避免循环节点反复建任务 */
+function commentConfigSignature(config: any): string {
+  const payload = {
+    name: stringValue(config?.name, 128),
+    target_type: config?.target_type === 'video' ? 'video' : 'search',
+    target_url: stringValue(config?.target_url, 500),
+    keywords: stringList(config?.keywords),
+    benchmarks: stringList(config?.benchmarks),
+    scope_industry: stringValue(config?.scope_industry, 128),
+    scope_region: stringValue(config?.scope_region, 128),
+    needs: stringValue(config?.needs, 1000),
+    video_limit: Number(config?.video_limit) || 10,
+    comments_per_video: Number(config?.comments_per_video) || 50,
+    max_comments: Number(config?.max_comments) || 100,
+    auto_dm: config?.auto_dm !== false,
+    require_confirm: config?.require_confirm === true,
+    filters: config?.filters && typeof config.filters === 'object' ? config.filters : {},
+  };
+  return crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex');
+}
+
+/** 评论节点任务来源：已有模板直接复用；节点内配置按签名复用/新建 */
+async function resolveCommentTaskForNode(userId: number, node: any, config: any): Promise<number> {
+  const source = String(config?.source || (config?.task_id ? 'template' : 'inline'));
+  if (source === 'template') {
+    const taskId = Number(config?.task_id) || 0;
+    if (!taskId) throw new Error('评论节点未选择评论任务模板');
+    return taskId;
+  }
+
+  const name = stringValue(config?.name, 128);
+  if (!name) throw new Error('评论节点未填写任务名称');
+  const targetType = config?.target_type === 'video' ? 'video' : 'search';
+  const targetUrl = stringValue(config?.target_url, 500);
+  const keywords = stringList(config?.keywords);
+  const benchmarks = stringList(config?.benchmarks);
+  if (targetType === 'video' && !targetUrl) throw new Error('评论节点未填写目标视频链接');
+  if (targetType === 'search' && keywords.length === 0 && benchmarks.length === 0) {
+    throw new Error('评论节点至少填写一个关键词或对标账号');
+  }
+
+  const signature = commentConfigSignature(config);
+  const reusableId = Number(config?.inline_task_id) || 0;
+  if (reusableId && config?.inline_sig === signature) {
+    const exists = await query(
+      `SELECT id FROM growth_comment_task WHERE id = $1 AND user_id = $2`,
+      [reusableId, userId],
+    );
+    if (exists.rows[0]) return reusableId;
+  }
+
+  const videoLimit = Math.max(1, Math.min(50, Number(config?.video_limit) || 10));
+  const perVideo = Math.max(10, Math.min(200, Number(config?.comments_per_video) || 50));
+  const created = await createCommentTask(userId, {
+    name,
+    target_type: targetType,
+    target_url: targetType === 'video' ? targetUrl : undefined,
+    keywords: targetType === 'search' ? keywords : [],
+    benchmarks: targetType === 'search' ? benchmarks : [],
+    scope_industry: stringValue(config?.scope_industry, 128) || undefined,
+    scope_region: stringValue(config?.scope_region, 128) || undefined,
+    needs: stringValue(config?.needs, 1000) || undefined,
+    search_mode: benchmarks.length > 0 ? 'mixed' : 'keyword',
+    video_limit: videoLimit,
+    comments_per_video: perVideo,
+    max_comments:
+      targetType === 'video'
+        ? Math.max(1, Math.min(2000, Number(config?.max_comments) || 100))
+        : videoLimit * perVideo,
+    auto_dm: config?.auto_dm !== false,
+    filters: config?.filters && typeof config.filters === 'object' ? config.filters : {},
+    require_confirm: config?.require_confirm === true,
+  });
+  if ('error' in created) throw new Error(String(created.error));
+  const taskId = Number(created.tasks?.[0]?.id) || 0;
+  if (!taskId) throw new Error('评论任务创建失败');
+
+  await query(
+    `UPDATE growth_comprehensive_node
+     SET config = COALESCE(config, '{}'::jsonb) || $2::jsonb, updated_at = NOW()
+     WHERE id = $1`,
+    [Number(node.id), JSON.stringify({ inline_task_id: taskId, inline_sig: signature })],
+  );
+  return taskId;
 }
 
 
@@ -514,12 +702,11 @@ async function executeStage(userId: number, node: any) {
   }
 
   if (node.stage === 'comment') {
-    const taskId = Number(config.task_id) || 0;
+    const taskId = await resolveCommentTaskForNode(userId, node, config);
     const agentId = Number(config.agent_id) || 0;
     const accountIds = Array.isArray(config.account_ids)
       ? config.account_ids.map(Number).filter(Boolean)
       : [];
-    if (!taskId) throw new Error('评论节点未选择评论任务模板');
     if (!agentId) throw new Error('评论节点未选择执行业务员');
     if (accountIds.length === 0) throw new Error('评论节点未选择执行账号');
     const result = await claimCommentTask(userId, taskId, agentId, accountIds);
@@ -772,10 +959,11 @@ export async function listComprehensiveOptions(userId: number) {
       [userId],
     ),
     query(
-      `SELECT pa.id, pa.account_name, pa.avatar_url, pa.health_status,
+      `SELECT pa.id, pa.account_name, pa.avatar_url, pa.health_status, pa.platform,
               pa.growth_agent_id AS agent_id, pa.run_device_id
        FROM platform_auth pa
-       WHERE pa.user_id = $1::text AND pa.platform_type = 'growth' AND pa.platform = 'dy'
+       WHERE pa.user_id = $1::text AND pa.platform_type = 'growth'
+         AND pa.platform IN ('dy', 'xhs', 'sph')
        ORDER BY pa.created_at ASC`,
       [String(userId)],
     ),

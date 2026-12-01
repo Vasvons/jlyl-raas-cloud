@@ -4642,6 +4642,11 @@ export async function migrate() {
       )
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_publish_task_user ON growth_publish_task(user_id, status, created_at DESC)`);
+    // v3.3 综合任务矩阵发布节点：节点内指定发布账号与排期
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS account_id INTEGER`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS agent_id INTEGER`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS schedule_mode VARCHAR(16) DEFAULT 'now'`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS interval_minutes INTEGER`);
 
     console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment_claim / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure / comprehensive / content_task / publish_task）');
 
