@@ -300,6 +300,10 @@ export async function updateGrowthDevice(
           await client.query('ROLLBACK');
           return { error: '业务员不存在' as const };
         }
+        if (device.agent_id && Number(device.agent_id) !== nextAgentId) {
+          await client.query('ROLLBACK');
+          return { error: '该设备已绑定给其他业务员，请换一台设备后再识别绑定' as const };
+        }
         const otherRes = await client.query(
           `SELECT device_name, machine_id FROM growth_device
            WHERE user_id = $1 AND agent_id = $2 AND id <> $3`,
@@ -399,7 +403,7 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
     [userId, machineId],
   );
   const device = devRes.rows[0];
-  if (!device) return { error: '设备不存在或已停用，请先在该电脑启动一次浏览器 Worker 完成注册' as const };
+  if (!device) return { error: '设备不存在或已停用，请先在该电脑的「业务员与设备」里重新识别并绑定设备' as const };
   if (!device.agent_id) return { error: '该设备还未绑定业务员，请先在「业务员与设备」为设备指定业务员' as const };
 
   if (
@@ -758,7 +762,7 @@ export async function createGrowthAccount(
       [userId, machineId],
     );
     const device = devRes.rows[0];
-    if (!device) return { error: '本机尚未注册设备，请先启动浏览器闭环 Worker 再绑定账号' as const };
+    if (!device) return { error: '本机尚未识别设备，请先在「业务员与设备」里为业务员点击「识别并绑定设备」，再绑定账号' as const };
     if (!device.agent_id) {
       return { error: '本机设备还未绑定业务员，请先到「业务员与设备」为该设备指定业务员' as const };
     }
