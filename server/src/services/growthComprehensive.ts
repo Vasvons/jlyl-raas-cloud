@@ -376,7 +376,7 @@ export async function syncGrowthContentTasks(userId: number, tasks: any[]) {
          planned_outputs = EXCLUDED.planned_outputs,
          outputs = EXCLUDED.outputs,
          real_render = EXCLUDED.real_render,
-         detail = EXCLUDED.detail,
+         detail = COALESCE(growth_content_task.detail, '{}'::jsonb) || COALESCE(EXCLUDED.detail, '{}'::jsonb),
          updated_at = NOW()
        RETURNING *`,
       [
