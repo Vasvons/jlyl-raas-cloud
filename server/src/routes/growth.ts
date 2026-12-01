@@ -86,6 +86,8 @@ import {
   runComprehensiveNode,
   listComprehensiveRuns,
   listComprehensiveOptions,
+  listGrowthContentTasks,
+  syncGrowthContentTasks,
 } from '../services/growthComprehensive';
 import { chatCompletion } from '../services/content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
@@ -1357,6 +1359,26 @@ router.post('/worker/watch/:accountId/result', async (req, res) => {
     const state = await completeWatch(getUserId(req), Number(req.params.accountId), { status, error_msg });
     if (!state) return fail(res, '值守配置不存在', 404);
     res.json({ code: 200, data: state });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+/* ---------------- 内容生产 → 矩阵发布 ---------------- */
+
+router.get('/content-tasks', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await listGrowthContentTasks(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/content-tasks/sync', async (req, res) => {
+  try {
+    const tasks = Array.isArray(req.body?.tasks) ? req.body.tasks : [];
+    if (tasks.length > 100) return fail(res, '一次最多同步 100 条内容任务');
+    res.json({ code: 200, data: await syncGrowthContentTasks(getUserId(req), tasks) });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

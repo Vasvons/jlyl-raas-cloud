@@ -4600,7 +4600,47 @@ export async function migrate() {
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comprehensive_run_task ON growth_comprehensive_run(task_id, created_at DESC)`);
 
-    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment_claim / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure / comprehensive）');
+    // v3.1 内容生产 → 矩阵发布：内容生产任务与矩阵发布任务（仅限本模块内容）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_content_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        task_key VARCHAR(64) NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        content_type VARCHAR(16) DEFAULT 'video',
+        mode VARCHAR(24) DEFAULT 'oneclick',
+        status VARCHAR(16) DEFAULT 'draft',
+        progress INTEGER DEFAULT 0,
+        planned_outputs INTEGER DEFAULT 0,
+        outputs INTEGER DEFAULT 0,
+        real_render BOOLEAN DEFAULT FALSE,
+        source VARCHAR(16) DEFAULT 'studio',
+        detail JSONB DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, task_key)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_content_task_user ON growth_content_task(user_id, updated_at DESC)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_content_task_ready ON growth_content_task(user_id, outputs DESC)`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_publish_task (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        content_task_id INTEGER NOT NULL REFERENCES growth_content_task(id) ON DELETE CASCADE,
+        platform VARCHAR(16) NOT NULL,
+        status VARCHAR(16) DEFAULT 'pending',
+        source VARCHAR(24) DEFAULT 'comprehensive',
+        comprehensive_node_id INTEGER,
+        scheduled_at TIMESTAMP,
+        error_msg TEXT,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_publish_task_user ON growth_publish_task(user_id, status, created_at DESC)`);
+
+    console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment_claim / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure / comprehensive / content_task / publish_task）');
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

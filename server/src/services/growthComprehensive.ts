@@ -1,8 +1,9 @@
 /**
- * v3.0 综合任务：节点图 + 单次/循环/触发节点
+ * v3.1 综合任务：节点图 + 单次/循环/触发节点
  *
  * 真实执行：
- *  - publish：按文章 + 平台调用 createPublishTask 生成真实发布任务
+ *  - content_produce：在「内容生产」生成待制作任务，本机完成渲染后才有可发布产物
+ *  - publish（矩阵发布）：只引用本模块内容生产已产出的内容，生成矩阵发布任务，不再引用其他模块文章
  *  - comment：调用领取制 claimCommentTask，模板保持可复用
  *  - exposure：创建真实公域曝光任务
  *  - wecom_reception：开启对应抖音账号的值守（growth_watch_state）
@@ -11,12 +12,17 @@
  */
 import crypto from 'crypto';
 import { pool, query } from '../db';
-import { createPublishTask } from '../repository';
 import { claimCommentTask, createGrowthExposureTask } from './growthRepository';
 import { createGroupTask, createMomentTask } from './growthWecom';
 
 export type NodeType = 'single' | 'loop' | 'trigger';
-export type NodeStage = 'publish' | 'comment' | 'exposure' | 'wecom_reception' | 'wecom_ops';
+export type NodeStage =
+  | 'content_produce'
+  | 'publish'
+  | 'comment'
+  | 'exposure'
+  | 'wecom_reception'
+  | 'wecom_ops';
 
 export interface ComprehensiveNodeInput {
   id?: number;
@@ -37,7 +43,14 @@ export interface ComprehensiveSaveInput {
   nodes?: ComprehensiveNodeInput[];
 }
 
-const STAGE_SET = new Set(['publish', 'comment', 'exposure', 'wecom_reception', 'wecom_ops']);
+const STAGE_SET = new Set([
+  'content_produce',
+  'publish',
+  'comment',
+  'exposure',
+  'wecom_reception',
+  'wecom_ops',
+]);
 const NODE_TYPE_SET = new Set(['single', 'loop', 'trigger']);
 
 function normalizeNode(input: ComprehensiveNodeInput): ComprehensiveNodeInput {
@@ -317,24 +330,171 @@ async function recordRun(
   return result.rows[0]?.id as number;
 }
 
+/* ---------------- 内容生产 / 矩阵发布 ---------------- */
+
+const CONTENT_MODES = new Set(['storyboard', 'free', 'oneclick', 'digital']);
+const CONTENT_STATUS = new Set(['draft', 'rendering', 'done', 'failed']);
+
+export async function listGrowthContentTasks(userId: number) {
+  const result = await query(
+    `SELECT id, task_key, name, content_type, mode, status, progress,
+            planned_outputs, outputs, real_render, source, detail, created_at, updated_at
+     FROM growth_content_task
+     WHERE user_id = $1
+     ORDER BY updated_at DESC
+     LIMIT 200`,
+    [userId],
+  );
+  return result.rows;
+}
+
+/** 桌面端内容生产任务同步（本机任务 → 云端，供矩阵发布选择） */
+export async function syncGrowthContentTasks(userId: number, tasks: any[]) {
+  const list = Array.isArray(tasks) ? tasks.slice(0, 100) : [];
+  const saved: any[] = [];
+  for (const item of list) {
+    const taskKey = String(item?.task_key || '').trim().slice(0, 64);
+    const name = String(item?.name || '').trim().slice(0, 128);
+    if (!taskKey || !name) continue;
+    const contentType = item?.content_type === 'article' ? 'article' : 'video';
+    const mode = CONTENT_MODES.has(String(item?.mode)) ? String(item.mode) : 'oneclick';
+    const status = CONTENT_STATUS.has(String(item?.status)) ? String(item.status) : 'draft';
+    const progress = Math.max(0, Math.min(100, Number(item?.progress) || 0));
+    const plannedOutputs = Math.max(0, Math.min(1000, Number(item?.planned_outputs) || 0));
+    const outputs = Math.max(0, Math.min(1000, Number(item?.outputs) || 0));
+    const detail = item?.detail && typeof item.detail === 'object' ? item.detail : {};
+    const result = await query(
+      `INSERT INTO growth_content_task
+         (user_id, task_key, name, content_type, mode, status, progress, planned_outputs, outputs, real_render, source, detail, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'studio',$11::jsonb,NOW())
+       ON CONFLICT (user_id, task_key) DO UPDATE SET
+         name = EXCLUDED.name,
+         content_type = EXCLUDED.content_type,
+         mode = EXCLUDED.mode,
+         status = EXCLUDED.status,
+         progress = EXCLUDED.progress,
+         planned_outputs = EXCLUDED.planned_outputs,
+         outputs = EXCLUDED.outputs,
+         real_render = EXCLUDED.real_render,
+         detail = EXCLUDED.detail,
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        userId,
+        taskKey,
+        name,
+        contentType,
+        mode,
+        status,
+        progress,
+        plannedOutputs,
+        outputs,
+        Boolean(item?.real_render),
+        JSON.stringify(detail),
+      ],
+    );
+    saved.push(result.rows[0]);
+  }
+  return saved;
+}
+
+/** 内容生产节点：在云端登记一条待制作任务，桌面端「内容生产」拉取后本机渲染 */
+async function createContentTaskForNode(userId: number, node: any, config: any) {
+  const name = String(config?.name || node.title || '综合任务-内容生产').trim().slice(0, 128);
+  if (!name) throw new Error('内容生产节点未填写任务名称');
+  const mode = CONTENT_MODES.has(String(config?.mode)) ? String(config.mode) : 'oneclick';
+  const plannedOutputs = Math.max(1, Math.min(100, Number(config?.planned_outputs) || 5));
+  const detail = {
+    script: config?.script ? String(config.script).slice(0, 5000) : undefined,
+    from_comprehensive_node: Number(node.id) || undefined,
+  };
+  const result = await query(
+    `INSERT INTO growth_content_task
+       (user_id, task_key, name, content_type, mode, status, progress, planned_outputs, outputs, real_render, source, detail)
+     VALUES ($1,$2,$3,'video',$4,'draft',0,$5,0,FALSE,'comprehensive',$6::jsonb)
+     RETURNING id, task_key, name, mode, planned_outputs`,
+    [
+      userId,
+      `ct_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`,
+      name,
+      mode,
+      plannedOutputs,
+      JSON.stringify(detail),
+    ],
+  );
+  return result.rows[0];
+}
+
+/** 矩阵发布节点：只允许引用内容生产已产出的内容 */
+async function createPublishTasksForNode(userId: number, node: any, config: any) {
+  const contentTaskIds: number[] = Array.isArray(config?.content_task_ids)
+    ? Array.from(
+        new Set<number>(
+          config.content_task_ids
+            .map((v: any) => Number(v))
+            .filter((v: number) => Number.isFinite(v) && v > 0),
+        ),
+      )
+    : [];
+  const platforms: string[] = Array.isArray(config?.platforms)
+    ? Array.from(new Set<string>(config.platforms.map((v: any) => String(v)).filter(Boolean)))
+    : [];
+  if (contentTaskIds.length === 0) throw new Error('矩阵发布节点未选择内容生产产物');
+  if (platforms.length === 0) throw new Error('矩阵发布节点未选择发布平台');
+
+  const result = await query(
+    `SELECT id, name, outputs FROM growth_content_task
+     WHERE user_id = $1 AND id = ANY($2::int[])`,
+    [userId, contentTaskIds],
+  );
+  const found = new Map<number, any>(result.rows.map((row: any) => [Number(row.id), row]));
+  const missing = contentTaskIds.filter((id) => !found.has(id));
+  if (missing.length > 0) throw new Error(`内容生产任务 #${missing.join('、#')} 不存在`);
+  const notReady = contentTaskIds
+    .map((id) => found.get(id))
+    .filter((row) => Number(row?.outputs || 0) <= 0);
+  if (notReady.length > 0) {
+    throw new Error(`内容「${notReady.map((row) => row.name).join('、')}」还没有产出，请先在本机「内容生产」完成渲染`);
+  }
+
+  const created: Array<{ content_task_id: number; platform: string; publish_task_id: number }> = [];
+  for (const contentTaskId of contentTaskIds) {
+    for (const platform of platforms) {
+      const inserted = await query(
+        `INSERT INTO growth_publish_task
+           (user_id, content_task_id, platform, status, source, comprehensive_node_id)
+         VALUES ($1,$2,$3,'pending','comprehensive',$4)
+         RETURNING id`,
+        [userId, contentTaskId, platform, Number(node.id) || null],
+      );
+      created.push({
+        content_task_id: contentTaskId,
+        platform,
+        publish_task_id: Number(inserted.rows[0].id),
+      });
+    }
+  }
+  return created;
+}
+
+
 async function executeStage(userId: number, node: any) {
   const config = node.config && typeof node.config === 'object' ? node.config : {};
+
+  if (node.stage === 'content_produce') {
+    const contentTask = await createContentTaskForNode(userId, node, config);
+    return {
+      content_produce: {
+        content_task_id: contentTask.id,
+        task_key: contentTask.task_key,
+        name: contentTask.name,
+        note: '已生成待制作任务，需在本机「内容生产」完成渲染后才会产生可发布内容',
+      },
+    };
+  }
+
   if (node.stage === 'publish') {
-    const articleIds = Array.isArray(config.article_ids)
-      ? config.article_ids.map(Number).filter(Boolean)
-      : [];
-    const platforms = Array.isArray(config.platforms) ? config.platforms.map(String).filter(Boolean) : [];
-    if (articleIds.length === 0) throw new Error('发布节点未选择文章');
-    if (platforms.length === 0) throw new Error('发布节点未选择发布平台');
-    const created: any[] = [];
-    for (const articleId of articleIds) {
-      const res = await createPublishTask({
-        user_id: userId,
-        article_id: articleId,
-        target_platforms: platforms,
-      });
-      created.push({ article_id: articleId, publish_task_id: res.taskId, skipped: res.skipped });
-    }
+    const created = await createPublishTasksForNode(userId, node, config);
     return { publish: created };
   }
 
@@ -587,7 +747,7 @@ export async function listComprehensiveRuns(userId: number, taskId: number) {
 }
 
 export async function listComprehensiveOptions(userId: number) {
-  const [agentsRes, accountsRes, taskRes, articleRes, welcomeRes] = await Promise.all([
+  const [agentsRes, accountsRes, taskRes, contentRes, welcomeRes] = await Promise.all([
     query(
       `SELECT a.id, a.name, a.role, a.status,
               d.machine_id, d.device_name, d.last_heartbeat_at
@@ -617,8 +777,10 @@ export async function listComprehensiveOptions(userId: number) {
       [userId],
     ),
     query(
-      `SELECT id, title, target_platform AS platform, status, create_time AS created_at
-       FROM article WHERE user_id = $1 ORDER BY create_time DESC LIMIT 100`,
+      `SELECT id, task_key, name, content_type, mode, status, planned_outputs, outputs, updated_at
+       FROM growth_content_task
+       WHERE user_id = $1
+       ORDER BY updated_at DESC LIMIT 100`,
       [userId],
     ),
     query(
@@ -631,7 +793,7 @@ export async function listComprehensiveOptions(userId: number) {
     agents: agentsRes.rows,
     accounts: accountsRes.rows,
     commentTasks: taskRes.rows,
-    articles: articleRes.rows,
+    contentTasks: contentRes.rows,
     welcomeRules: welcomeRes.rows,
     // 企微标签由桌面端按需调用 /growth/wecom/tags 获取（需已配置企微）
     wecomTags: [],
