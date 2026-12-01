@@ -335,6 +335,15 @@ async function recordRun(
 const CONTENT_MODES = new Set(['storyboard', 'free', 'oneclick', 'digital']);
 const CONTENT_STATUS = new Set(['draft', 'rendering', 'done', 'failed']);
 
+/** 矩阵发布仅支持的平台（其余平台不再出现在节点配置中） */
+const MATRIX_PLATFORM_OPTIONS = [
+  { value: 'dy', label: '抖音' },
+  { value: 'xhs', label: '小红书' },
+  { value: 'wxgzh', label: '微信公众号' },
+  { value: 'sph', label: '视频号' },
+];
+const MATRIX_PLATFORM_SET = new Set(MATRIX_PLATFORM_OPTIONS.map((p) => p.value));
+
 export async function listGrowthContentTasks(userId: number) {
   const result = await query(
     `SELECT id, task_key, name, content_type, mode, status, progress,
@@ -437,7 +446,13 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
       )
     : [];
   const platforms: string[] = Array.isArray(config?.platforms)
-    ? Array.from(new Set<string>(config.platforms.map((v: any) => String(v)).filter(Boolean)))
+    ? Array.from(
+        new Set<string>(
+          config.platforms
+            .map((v: any) => String(v))
+            .filter((v: string) => MATRIX_PLATFORM_SET.has(v)),
+        ),
+      )
     : [];
   if (contentTaskIds.length === 0) throw new Error('矩阵发布节点未选择内容生产产物');
   if (platforms.length === 0) throw new Error('矩阵发布节点未选择发布平台');
@@ -797,19 +812,6 @@ export async function listComprehensiveOptions(userId: number) {
     welcomeRules: welcomeRes.rows,
     // 企微标签由桌面端按需调用 /growth/wecom/tags 获取（需已配置企微）
     wecomTags: [],
-    platforms: [
-      { value: 'bjh', label: '百家号' },
-      { value: 'csdn', label: 'CSDN' },
-      { value: 'js', label: '简书' },
-      { value: 'zh', label: '知乎' },
-      { value: 'xhs', label: '小红书' },
-      { value: 'qeh', label: '企鹅号' },
-      { value: 'sohu', label: '搜狐号' },
-      { value: 'tt', label: '今日头条' },
-      { value: 'wxgzh', label: '微信公众号' },
-      { value: 'wy', label: '网易号' },
-      { value: 'bili', label: 'B站' },
-      { value: 'dy', label: '抖音' },
-    ],
+    platforms: MATRIX_PLATFORM_OPTIONS,
   };
 }
