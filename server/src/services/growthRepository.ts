@@ -212,7 +212,7 @@ export async function listGrowthAccounts(userId: number) {
      LEFT JOIN growth_watch_state w ON w.account_id = pa.id
      LEFT JOIN growth_agent ga ON ga.id = pa.growth_agent_id
      LEFT JOIN growth_device gd ON gd.machine_id = pa.run_device_id AND gd.user_id = $1::int
-     WHERE pa.platform IN ('dy', 'xhs')
+     WHERE pa.platform IN ('dy', 'xhs', 'sph')
        AND pa.platform_type = 'growth'
        AND pa.user_id = $1
      ORDER BY pa.created_at DESC`,
@@ -228,7 +228,7 @@ export const DEVICE_ONLINE_MS = 2 * 60 * 1000;
 /** 账号独占租约时长（分钟） */
 export const ACCOUNT_LEASE_MINUTES = 3;
 
-export const GROWTH_DEVICE_DEFAULTS = { dy_limit: 3, xhs_limit: 2, browser_limit: 3 };
+export const GROWTH_DEVICE_DEFAULTS = { dy_limit: 3, xhs_limit: 2, sph_limit: 2, browser_limit: 3 };
 
 /** 注册设备 / 刷新心跳（幂等） */
 export async function ensureGrowthDevice(
@@ -272,11 +272,14 @@ export async function listGrowthDevices(userId: number) {
   return devices.rows.map((d: any) => {
     const dy = counts.rows.find((c: any) => c.run_device_id === d.machine_id && c.platform === 'dy');
     const xhs = counts.rows.find((c: any) => c.run_device_id === d.machine_id && c.platform === 'xhs');
+    const sph = counts.rows.find((c: any) => c.run_device_id === d.machine_id && c.platform === 'sph');
     const last = d.last_heartbeat_at ? new Date(d.last_heartbeat_at).getTime() : 0;
     return {
       ...d,
+      sph_limit: Number(d.sph_limit ?? 2),
       dy_count: dy?.count || 0,
       xhs_count: xhs?.count || 0,
+      sph_count: sph?.count || 0,
       online: Boolean(last && Date.now() - last < DEVICE_ONLINE_MS),
     };
   });
@@ -290,6 +293,7 @@ export async function updateGrowthDevice(
     device_name?: string;
     dy_limit?: number;
     xhs_limit?: number;
+    sph_limit?: number;
     browser_limit?: number;
     status?: string;
     agent_id?: number | null;
@@ -346,7 +350,7 @@ export async function updateGrowthDevice(
         if (count > 0) {
           await client.query('ROLLBACK');
           return {
-            error: `该设备还有 ${count} 个账号，请先在「获客账号」把账号移到其他设备或解除绑定，再解除业务员` as const,
+            error: `该设备还有 ${count} 个账号，请先在「业务员与账号」解绑这些账号，再解除业务员` as const,
           };
         }
       }
@@ -361,6 +365,7 @@ export async function updateGrowthDevice(
     if (input.device_name !== undefined) push('device_name', String(input.device_name).slice(0, 64));
     if (input.dy_limit !== undefined) push('dy_limit', Math.max(0, Math.min(50, Number(input.dy_limit) || 0)));
     if (input.xhs_limit !== undefined) push('xhs_limit', Math.max(0, Math.min(50, Number(input.xhs_limit) || 0)));
+    if (input.sph_limit !== undefined) push('sph_limit', Math.max(0, Math.min(50, Number(input.sph_limit) || 0)));
     if (input.browser_limit !== undefined) {
       push('browser_limit', Math.max(1, Math.min(10, Number(input.browser_limit) || 1)));
     }
@@ -423,8 +428,8 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
     [userId, machineId],
   );
   const device = devRes.rows[0];
-  if (!device) return { error: '设备不存在或已停用，请先在该电脑的「业务员与设备」里重新识别并绑定设备' as const };
-  if (!device.agent_id) return { error: '该设备还未绑定业务员，请先在「业务员与设备」为设备指定业务员' as const };
+  if (!device) return { error: '设备不存在或已停用，请先在该电脑的「业务员与账号」里重新识别并绑定设备' as const };
+  if (!device.agent_id) return { error: '该设备还未绑定业务员，请先在「业务员与账号」为设备指定业务员' as const };
 
   if (
     acc.lease_device_id &&
@@ -442,9 +447,14 @@ export async function bindAccountDevice(userId: number, accountId: number, machi
          AND run_device_id = $2 AND platform = $3`,
       [String(userId), machineId, acc.platform],
     );
-    const limit = acc.platform === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
+    const limit =
+      acc.platform === 'xhs'
+        ? Number(device.xhs_limit ?? 2)
+        : acc.platform === 'sph'
+          ? Number(device.sph_limit ?? 2)
+          : Number(device.dy_limit ?? 3);
     if (Number(countRes.rows[0]?.count || 0) >= limit) {
-      const label = acc.platform === 'xhs' ? '小红书' : '抖音';
+      const label = acc.platform === 'xhs' ? '小红书' : acc.platform === 'sph' ? '视频号' : '抖音';
       return { error: `该设备${label}账号已达上限（${limit} 个），请换一台设备或调整该设备上限` as const };
     }
   }
@@ -513,9 +523,11 @@ export async function listGrowthAgents(userId: number) {
               WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth' AND pa.platform = 'dy') AS dy_count,
             (SELECT COUNT(*)::int FROM platform_auth pa
               WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth' AND pa.platform = 'xhs') AS xhs_count,
+            (SELECT COUNT(*)::int FROM platform_auth pa
+              WHERE pa.growth_agent_id = a.id AND pa.platform_type = 'growth' AND pa.platform = 'sph') AS sph_count,
             (SELECT COUNT(*)::int FROM growth_lead l WHERE l.agent_id = a.id AND l.user_id = a.user_id) AS lead_count,
             d.id AS device_id, d.machine_id AS device_machine_id, d.device_name,
-            d.dy_limit, d.xhs_limit, d.last_heartbeat_at, d.status AS device_status
+            d.dy_limit, d.xhs_limit, d.sph_limit, d.last_heartbeat_at, d.status AS device_status
      FROM growth_agent a
      LEFT JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
      WHERE a.user_id = $1
@@ -525,7 +537,7 @@ export async function listGrowthAgents(userId: number) {
   const accounts = await query(
     `SELECT id, account_name, avatar_url, health_status, growth_agent_id, platform, run_device_id
      FROM platform_auth
-     WHERE platform IN ('dy', 'xhs') AND platform_type = 'growth' AND user_id = $1::text
+     WHERE platform IN ('dy', 'xhs', 'sph') AND platform_type = 'growth' AND user_id = $1::text
      ORDER BY created_at DESC`,
     [String(userId)],
   );
@@ -541,6 +553,7 @@ export async function listGrowthAgents(userId: number) {
             device_name: agent.device_name,
             dy_limit: Number(agent.dy_limit ?? 3),
             xhs_limit: Number(agent.xhs_limit ?? 2),
+            sph_limit: Number(agent.sph_limit ?? 2),
             status: agent.device_status,
             last_heartbeat_at: agent.last_heartbeat_at,
             online: Boolean(last && now - last < DEVICE_ONLINE_MS),
@@ -671,7 +684,7 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
   );
   const device = deviceRes.rows[0];
   if (!device) {
-    return { error: '该业务员还没有负责设备，请先在「业务员与设备」绑定设备' as const };
+    return { error: '该业务员还没有负责设备，请先在「业务员与账号」绑定设备' as const };
   }
 
   const ids = Array.from(new Set((Array.isArray(accountIds) ? accountIds : []).map(Number).filter(Boolean)));
@@ -682,13 +695,13 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
       const selectedRes = await client.query(
         `SELECT id, account_name, platform, run_device_id FROM platform_auth
          WHERE id = ANY($1::int[]) AND user_id = $2::text
-           AND platform IN ('dy', 'xhs') AND platform_type = 'growth'
+           AND platform IN ('dy', 'xhs', 'sph') AND platform_type = 'growth'
          FOR UPDATE`,
         [ids, String(userId)],
       );
       if (selectedRes.rows.length !== ids.length) {
         await client.query('ROLLBACK');
-        return { error: '部分账号不存在或不属于获客账号' as const };
+        return { error: '部分账号不存在或不属于本模块账号' as const };
       }
       const conflict = selectedRes.rows.filter(
         (a: any) => a.run_device_id && a.run_device_id !== device.machine_id,
@@ -696,11 +709,12 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
       if (conflict.length > 0) {
         await client.query('ROLLBACK');
         return {
-          error: `账号「${conflict.map((a: any) => a.account_name).join('、')}」正在其他设备上运行，请先在「获客账号」调整设备` as const,
+          error: `账号「${conflict.map((a: any) => a.account_name).join('、')}」正在其他设备上运行，请先在「业务员与账号」调整设备` as const,
         };
       }
       const dyCount = selectedRes.rows.filter((a: any) => a.platform === 'dy').length;
       const xhsCount = selectedRes.rows.filter((a: any) => a.platform === 'xhs').length;
+      const sphCount = selectedRes.rows.filter((a: any) => a.platform === 'sph').length;
       if (dyCount > Number(device.dy_limit ?? 3)) {
         await client.query('ROLLBACK');
         return { error: `该设备抖音账号上限为 ${device.dy_limit ?? 3} 个，当前选择 ${dyCount} 个` as const };
@@ -708,6 +722,10 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
       if (xhsCount > Number(device.xhs_limit ?? 2)) {
         await client.query('ROLLBACK');
         return { error: `该设备小红书账号上限为 ${device.xhs_limit ?? 2} 个，当前选择 ${xhsCount} 个` as const };
+      }
+      if (sphCount > Number(device.sph_limit ?? 2)) {
+        await client.query('ROLLBACK');
+        return { error: `该设备视频号账号上限为 ${device.sph_limit ?? 2} 个，当前选择 ${sphCount} 个` as const };
       }
     }
 
@@ -726,7 +744,7 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
          SET growth_agent_id = $1, run_device_id = $2,
              lease_device_id = NULL, lease_expires_at = NULL
          WHERE id = ANY($3::int[]) AND user_id = $4::text
-           AND platform IN ('dy', 'xhs') AND platform_type = 'growth'`,
+           AND platform IN ('dy', 'xhs', 'sph') AND platform_type = 'growth'`,
         [agentId, device.machine_id, ids, String(userId)],
       );
     }
@@ -774,7 +792,7 @@ export async function createGrowthAccount(
 ) {
   let runDeviceId: string | null = null;
   let agentId: number | null = null;
-  const platformKey = input.platform === 'xhs' ? 'xhs' : 'dy';
+  const platformKey = input.platform === 'xhs' ? 'xhs' : input.platform === 'sph' ? 'sph' : 'dy';
   const machineId = String(input.machine_id || '').slice(0, 128);
 
   if (machineId) {
@@ -783,9 +801,9 @@ export async function createGrowthAccount(
       [userId, machineId],
     );
     const device = devRes.rows[0];
-    if (!device) return { error: '本机尚未识别设备，请先在「业务员与设备」里为业务员点击「识别并绑定设备」，再绑定账号' as const };
+    if (!device) return { error: '本机尚未识别设备，请先在「业务员与账号」里为业务员点击「识别并绑定设备」，再绑定账号' as const };
     if (!device.agent_id) {
-      return { error: '本机设备还未绑定业务员，请先到「业务员与设备」为该设备指定业务员' as const };
+      return { error: '本机设备还未绑定业务员，请先到「业务员与账号」为该设备指定业务员' as const };
     }
     const countRes = await query(
       `SELECT COUNT(*)::int AS count FROM platform_auth
@@ -793,14 +811,22 @@ export async function createGrowthAccount(
          AND run_device_id = $2 AND platform = $3`,
       [String(userId), machineId, platformKey],
     );
-    const limit = platformKey === 'xhs' ? Number(device.xhs_limit ?? 2) : Number(device.dy_limit ?? 3);
+    const limit =
+      platformKey === 'xhs'
+        ? Number(device.xhs_limit ?? 2)
+        : platformKey === 'sph'
+          ? Number(device.sph_limit ?? 2)
+          : Number(device.dy_limit ?? 3);
     if (Number(countRes.rows[0]?.count || 0) >= limit) {
-      const label = platformKey === 'xhs' ? '小红书' : '抖音';
+      const label = platformKey === 'xhs' ? '小红书' : platformKey === 'sph' ? '视频号' : '抖音';
       return { error: `本机${label}账号已达上限（${limit} 个），请调整设备上限或换一台电脑` as const };
     }
     runDeviceId = machineId;
     agentId = Number(device.agent_id);
   }
+
+  const defaultName =
+    platformKey === 'xhs' ? '小红书账号' : platformKey === 'sph' ? '视频号账号' : '抖音账号';
 
   const result = await query(
     `INSERT INTO platform_auth
@@ -812,7 +838,7 @@ export async function createGrowthAccount(
     [
       String(userId),
       platformKey,
-      input.account_name || (platformKey === 'xhs' ? '小红书账号' : '抖音账号'),
+      input.account_name || defaultName,
       typeof input.storage_state === 'string' ? input.storage_state : JSON.stringify(input.storage_state),
       input.avatar_url || '',
       input.expires_at || null,
@@ -1132,7 +1158,7 @@ export async function claimCommentTask(
     const device = devRes.rows[0];
     if (!device) {
       await client.query('ROLLBACK');
-      return { error: '该业务员还没有负责设备，请先在「业务员与设备」绑定设备' as const };
+      return { error: '该业务员还没有负责设备，请先在「业务员与账号」绑定设备' as const };
     }
 
     const accountsRes = await client.query(
@@ -1446,7 +1472,7 @@ export async function getGrowthOverview(userId: number) {
       query(
         `SELECT a.id, a.name, a.role, a.status,
                 d.id AS device_id, d.machine_id, d.device_name,
-                d.dy_limit, d.xhs_limit, d.last_heartbeat_at, d.status AS device_status
+                d.dy_limit, d.xhs_limit, d.sph_limit, d.last_heartbeat_at, d.status AS device_status
          FROM growth_agent a
          LEFT JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
          WHERE a.user_id = $1
@@ -1537,6 +1563,7 @@ export async function getGrowthOverview(userId: number) {
             device_name: a.device_name,
             dy_limit: Number(a.dy_limit ?? 3),
             xhs_limit: Number(a.xhs_limit ?? 2),
+            sph_limit: Number(a.sph_limit ?? 2),
             status: a.device_status,
             last_heartbeat_at: a.last_heartbeat_at,
             online: Boolean(last && now - last < DEVICE_ONLINE_MS),
@@ -1548,6 +1575,10 @@ export async function getGrowthOverview(userId: number) {
       ),
       xhs_count: pickCount(
         accountRows.rows.filter((r: any) => r.platform === 'xhs'),
+        a.id,
+      ),
+      sph_count: pickCount(
+        accountRows.rows.filter((r: any) => r.platform === 'sph'),
         a.id,
       ),
       pending_tasks: pickCount(
@@ -1584,6 +1615,7 @@ export async function getGrowthOverview(userId: number) {
       devices: agents.filter((a: any) => a.device).length,
       dy_accounts: sum('dy_count'),
       xhs_accounts: sum('xhs_count'),
+      sph_accounts: sum('sph_count'),
       pending_tasks: sum('pending_tasks') + sum('exposure_pending'),
       running_tasks: sum('running_tasks') + sum('exposure_running'),
       done_today: sum('done_today'),

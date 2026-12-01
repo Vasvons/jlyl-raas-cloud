@@ -239,10 +239,11 @@ router.post('/accounts', async (req, res) => {
   try {
     const { account_name, storage_state, avatar_url, expires_at, platform, machine_id } = req.body || {};
     if (!storage_state) return fail(res, '缺少登录态 storage_state');
-    const platformKey = platform === 'xhs' ? 'xhs' : 'dy';
+    const platformKey = platform === 'xhs' ? 'xhs' : platform === 'sph' ? 'sph' : 'dy';
+    const defaultName = platformKey === 'xhs' ? '小红书账号' : platformKey === 'sph' ? '视频号账号' : '抖音账号';
     const result = await createGrowthAccount(getUserId(req), {
       platform: platformKey,
-      account_name: account_name || (platformKey === 'xhs' ? '小红书账号' : '抖音账号'),
+      account_name: account_name || defaultName,
       storage_state,
       avatar_url,
       expires_at,

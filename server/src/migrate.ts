@@ -4055,6 +4055,7 @@ export async function migrate() {
         device_name VARCHAR(64),
         dy_limit INTEGER DEFAULT 3,
         xhs_limit INTEGER DEFAULT 2,
+        sph_limit INTEGER DEFAULT 2,
         browser_limit INTEGER DEFAULT 3,
         status VARCHAR(16) DEFAULT 'active',
         machine_info JSONB,
@@ -4065,6 +4066,8 @@ export async function migrate() {
       )
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_device_user ON growth_device(user_id, last_heartbeat_at DESC)`);
+    // v2.17.29：视频号账号上限（抖音 / 小红书 / 视频号三平台）
+    await client.query(`ALTER TABLE growth_device ADD COLUMN IF NOT EXISTS sph_limit INTEGER DEFAULT 2`);
     // 账号归属运行设备（跨设备同步账号池，但同一账号同一时间只允许一台设备运行）
     await client.query(`ALTER TABLE platform_auth ADD COLUMN IF NOT EXISTS run_device_id VARCHAR(128)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_pa_run_device ON platform_auth(run_device_id)`);
