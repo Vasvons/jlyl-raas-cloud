@@ -2,11 +2,12 @@
  * v3.1 综合任务：节点图 + 单次/循环/触发节点
  *
  * 真实执行：
- *  - content_produce：在「内容生产」生成待制作任务，本机完成渲染后才有可发布产物
- *  - publish（矩阵发布）：只引用本模块内容生产已产出的内容，生成矩阵发布任务，不再引用其他模块文章
+ *  - content_produce：为选中的内容生产任务写入生产条数，本机完成渲染后才有可发布产物
+ *  - publish（矩阵发布）：只引用本模块内容生产已产出的内容，按内容类型分别选择账号，生成矩阵发布任务
  *  - comment：调用领取制 claimCommentTask，模板保持可复用
  *  - exposure：创建真实公域曝光任务
- *  - wecom_reception：开启对应抖音账号的值守（growth_watch_state）
+ *  - dm_watch：开启私信值守（growth_watch_state）
+ *  - wecom_reception：开启对应抖音账号的值守（growth_watch_state）并启用欢迎语规则
  *  - wecom_ops：创建企微朋友圈 / 企业群发待确认任务（不伪造发送）
  *  - trigger：好友通过 / 线索回信 / 新评论线索 命中后真实更新线索阶段
  */
@@ -21,6 +22,7 @@ export type NodeStage =
   | 'publish'
   | 'comment'
   | 'exposure'
+  | 'dm_watch'
   | 'wecom_reception'
   | 'wecom_ops';
 
@@ -48,6 +50,7 @@ const STAGE_SET = new Set([
   'publish',
   'comment',
   'exposure',
+  'dm_watch',
   'wecom_reception',
   'wecom_ops',
 ]);
@@ -407,8 +410,8 @@ export async function syncGrowthContentTasks(userId: number, tasks: any[]) {
   return saved;
 }
 
-/** 内容生产节点：在云端登记一条待制作任务，桌面端「内容生产」拉取后本机渲染 */
-async function createContentTaskForNode(userId: number, node: any, config: any) {
+/** 内容生产节点（旧配置兼容）：在云端登记一条待制作任务，桌面端「内容生产」拉取后本机渲染 */
+async function createLegacyContentTaskForNode(userId: number, node: any, config: any) {
   const name = String(config?.name || node.title || '综合任务-内容生产').trim().slice(0, 128);
   if (!name) throw new Error('内容生产节点未填写任务名称');
   const mode = CONTENT_MODES.has(String(config?.mode)) ? String(config.mode) : 'oneclick';
@@ -436,6 +439,67 @@ async function createContentTaskForNode(userId: number, node: any, config: any) 
   return result.rows[0];
 }
 
+interface ContentPlanItem {
+  id: number;
+  outputs: number;
+}
+
+function parseContentPlanItems(config: any): ContentPlanItem[] {
+  const raw = Array.isArray(config?.content_tasks) ? config.content_tasks : [];
+  const items = new Map<number, ContentPlanItem>();
+  for (const item of raw) {
+    const id = Number(typeof item === 'object' && item ? item.id : item);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    const outputs = Math.max(1, Math.min(50, Number(item?.outputs) || 1));
+    items.set(id, { id, outputs });
+  }
+  return Array.from(items.values());
+}
+
+/** 内容生产节点：选中已有生产任务并分别写入生产条数，渲染仍在桌面端完成 */
+async function planContentTasksForNode(userId: number, node: any, config: any) {
+  const items = parseContentPlanItems(config);
+  if (items.length === 0) {
+    // 兼容旧节点配置：按名称/模式新建一条任务
+    return { legacy: true as const, task: await createLegacyContentTaskForNode(userId, node, config) };
+  }
+  const ids = items.map((item) => item.id);
+  const result = await query(
+    `SELECT id, name, content_type, status, planned_outputs, outputs
+     FROM growth_content_task WHERE user_id = $1 AND id = ANY($2::int[])`,
+    [userId, ids],
+  );
+  const found = new Map<number, any>(result.rows.map((row: any) => [Number(row.id), row]));
+  const missing = ids.filter((id) => !found.has(id));
+  if (missing.length > 0) throw new Error(`内容生产任务 #${missing.join('、#')} 不存在`);
+
+  const planned: any[] = [];
+  for (const item of items) {
+    const row = found.get(item.id);
+    await query(
+      `UPDATE growth_content_task
+       SET planned_outputs = $3,
+           detail = COALESCE(detail, '{}'::jsonb) || $4::jsonb,
+           updated_at = NOW()
+       WHERE id = $1 AND user_id = $2`,
+      [
+        item.id,
+        userId,
+        item.outputs,
+        JSON.stringify({ from_comprehensive_node: Number(node.id) || undefined }),
+      ],
+    );
+    planned.push({
+      content_task_id: item.id,
+      name: row?.name,
+      content_type: row?.content_type || 'video',
+      planned_outputs: item.outputs,
+      outputs: Number(row?.outputs) || 0,
+    });
+  }
+  return { legacy: false as const, planned };
+}
+
 /** 解析节点排期时间：datetime-local 按上海时区解释；带时区的 ISO 直接使用 */
 function parseScheduledAt(raw: any): Date | null {
   const text = String(raw || '').trim();
@@ -457,17 +521,34 @@ function parseScheduledAt(raw: any): Date | null {
   return new Date(ts);
 }
 
-/** 矩阵发布节点：只允许引用内容生产已产出的内容 */
+/** 内容类型可发布的平台：视频可发抖音/小红书/视频号，图文可发小红书/公众号 */
+const CONTENT_TYPE_PLATFORMS: Record<'video' | 'article', Set<string>> = {
+  video: new Set(['dy', 'xhs', 'sph']),
+  article: new Set(['xhs', 'wxgzh']),
+};
+const CONTENT_TYPE_LABELS: Record<'video' | 'article', string> = {
+  video: '视频',
+  article: '图文',
+};
+
+function contentPlanType(raw: any): 'video' | 'article' {
+  return raw === 'article' ? 'article' : 'video';
+}
+
+function numberList(value: any): number[] {
+  if (!Array.isArray(value)) return [];
+  return Array.from(
+    new Set<number>(
+      value
+        .map((v: any) => Number(v))
+        .filter((v: number) => Number.isFinite(v) && v > 0),
+    ),
+  );
+}
+
+/** 矩阵发布节点：只允许引用内容生产已产出的内容，并按内容类型分别指定发布账号 */
 async function createPublishTasksForNode(userId: number, node: any, config: any) {
-  const contentTaskIds: number[] = Array.isArray(config?.content_task_ids)
-    ? Array.from(
-        new Set<number>(
-          config.content_task_ids
-            .map((v: any) => Number(v))
-            .filter((v: number) => Number.isFinite(v) && v > 0),
-        ),
-      )
-    : [];
+  const contentTaskIds = numberList(config?.content_task_ids);
   const platforms: string[] = Array.isArray(config?.platforms)
     ? Array.from(
         new Set<string>(
@@ -478,31 +559,39 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
       )
     : [];
   if (contentTaskIds.length === 0) throw new Error('矩阵发布节点未选择内容生产产物');
-  if (platforms.length === 0) throw new Error('矩阵发布节点未选择发布平台');
 
-  // v2.17.31：节点内可直接指定发布账号（不选则按平台各生成一条任务）
-  const accountIds: number[] = Array.isArray(config?.account_ids)
-    ? Array.from(
-        new Set<number>(
-          config.account_ids
-            .map((v: any) => Number(v))
-            .filter((v: number) => Number.isFinite(v) && v > 0),
-        ),
-      )
-    : [];
+  const result = await query(
+    `SELECT id, name, content_type, outputs FROM growth_content_task
+     WHERE user_id = $1 AND id = ANY($2::int[])`,
+    [userId, contentTaskIds],
+  );
+  const found = new Map<number, any>(result.rows.map((row: any) => [Number(row.id), row]));
+  const missing = contentTaskIds.filter((id) => !found.has(id));
+  if (missing.length > 0) throw new Error(`内容生产任务 #${missing.join('、#')} 不存在`);
+  const notReady = contentTaskIds
+    .map((id) => found.get(id))
+    .filter((row) => Number(row?.outputs || 0) <= 0);
+  if (notReady.length > 0) {
+    throw new Error(`内容「${notReady.map((row) => row.name).join('、')}」还没有产出，请先在本机「内容生产」完成渲染`);
+  }
+
+  // v3.3：账号按内容类型分别选择；旧配置 account_ids 作为所有类型的兜底
+  const legacyAccountIds = numberList(config?.account_ids);
+  const byTypeRaw =
+    config?.accounts_by_type && typeof config.accounts_by_type === 'object' ? config.accounts_by_type : {};
+  const accountsByType: Record<'video' | 'article', number[]> = {
+    video: numberList(byTypeRaw.video).length > 0 ? numberList(byTypeRaw.video) : legacyAccountIds,
+    article: numberList(byTypeRaw.article).length > 0 ? numberList(byTypeRaw.article) : legacyAccountIds,
+  };
+  const allAccountIds = Array.from(new Set([...accountsByType.video, ...accountsByType.article]));
   let accountRows: any[] = [];
-  if (accountIds.length > 0) {
+  if (allAccountIds.length > 0) {
     const accountRes = await query(
       `SELECT id, platform, growth_agent_id FROM platform_auth
        WHERE user_id = $1::text AND platform_type = 'growth' AND id = ANY($2::int[])`,
-      [String(userId), accountIds],
+      [String(userId), allAccountIds],
     );
-    accountRows = accountRes.rows.filter(
-      (row: any) => platforms.includes(String(row.platform)) && MATRIX_PLATFORM_SET.has(String(row.platform)),
-    );
-    if (accountRows.length === 0) {
-      throw new Error('矩阵发布节点选择的账号与发布平台不匹配，请重新选择账号');
-    }
+    accountRows = accountRes.rows;
   }
 
   const rawMode = String(config?.schedule_mode || 'now');
@@ -520,29 +609,20 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
       ? Math.max(1, Math.min(1440, Number(config?.interval_minutes) || 30))
       : null;
 
-  const result = await query(
-    `SELECT id, name, outputs FROM growth_content_task
-     WHERE user_id = $1 AND id = ANY($2::int[])`,
-    [userId, contentTaskIds],
-  );
-  const found = new Map<number, any>(result.rows.map((row: any) => [Number(row.id), row]));
-  const missing = contentTaskIds.filter((id) => !found.has(id));
-  if (missing.length > 0) throw new Error(`内容生产任务 #${missing.join('、#')} 不存在`);
-  const notReady = contentTaskIds
-    .map((id) => found.get(id))
-    .filter((row) => Number(row?.outputs || 0) <= 0);
-  if (notReady.length > 0) {
-    throw new Error(`内容「${notReady.map((row) => row.name).join('、')}」还没有产出，请先在本机「内容生产」完成渲染`);
-  }
-
   const created: Array<{
     content_task_id: number;
+    content_type: 'video' | 'article';
     platform: string;
     publish_task_id: number;
     account_id?: number;
   }> = [];
 
-  const insertTask = async (contentTaskId: number, platform: string, account?: any) => {
+  const insertTask = async (
+    contentTaskId: number,
+    contentType: 'video' | 'article',
+    platform: string,
+    account?: any,
+  ) => {
     const inserted = await query(
       `INSERT INTO growth_publish_task
          (user_id, content_task_id, platform, status, source, comprehensive_node_id,
@@ -563,6 +643,7 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
     );
     created.push({
       content_task_id: contentTaskId,
+      content_type: contentType,
       platform,
       publish_task_id: Number(inserted.rows[0].id),
       ...(account ? { account_id: Number(account.id) } : {}),
@@ -570,13 +651,29 @@ async function createPublishTasksForNode(userId: number, node: any, config: any)
   };
 
   for (const contentTaskId of contentTaskIds) {
-    if (accountRows.length > 0) {
-      for (const account of accountRows) {
-        await insertTask(contentTaskId, String(account.platform), account);
+    const row = found.get(contentTaskId);
+    const contentType = contentPlanType(row?.content_type);
+    const typeLabel = CONTENT_TYPE_LABELS[contentType];
+    const selectedIds = accountsByType[contentType];
+    if (selectedIds.length > 0) {
+      const typeAccounts = accountRows.filter(
+        (account: any) =>
+          selectedIds.includes(Number(account.id)) &&
+          CONTENT_TYPE_PLATFORMS[contentType].has(String(account.platform)),
+      );
+      if (typeAccounts.length === 0) {
+        throw new Error(`矩阵发布节点为「${typeLabel}」选择的账号与内容类型不匹配，请重新选择`);
+      }
+      for (const account of typeAccounts) {
+        await insertTask(contentTaskId, contentType, String(account.platform), account);
       }
     } else {
-      for (const platform of platforms) {
-        await insertTask(contentTaskId, platform);
+      const typePlatforms = platforms.filter((p) => CONTENT_TYPE_PLATFORMS[contentType].has(p));
+      if (typePlatforms.length === 0) {
+        throw new Error(`矩阵发布节点未为「${typeLabel}」选择发布账号或平台`);
+      }
+      for (const platform of typePlatforms) {
+        await insertTask(contentTaskId, contentType, platform);
       }
     }
   }
@@ -681,17 +778,47 @@ async function resolveCommentTaskForNode(userId: number, node: any, config: any)
 }
 
 
+/** 开启账号私信值守（无记录时自动创建） */
+async function enableWatchForAccounts(userId: number, accountIds: number[], interval: number) {
+  const updated: number[] = [];
+  for (const accountId of accountIds) {
+    const upserted = await query(
+      `INSERT INTO growth_watch_state (account_id, user_id, enabled, interval_minutes, status, updated_at)
+       SELECT pa.id, $1, TRUE, $3, 'idle', NOW()
+       FROM platform_auth pa
+       WHERE pa.id = $2 AND pa.user_id = $1::text AND pa.platform_type = 'growth'
+       ON CONFLICT (account_id) DO UPDATE SET
+         enabled = TRUE, interval_minutes = EXCLUDED.interval_minutes,
+         status = 'idle', error_msg = NULL, updated_at = NOW()
+       RETURNING account_id`,
+      [userId, accountId, interval],
+    );
+    if (!upserted.rows[0]) throw new Error(`账号 #${accountId} 不存在或不属于当前用户`);
+    updated.push(accountId);
+  }
+  return updated;
+}
+
 async function executeStage(userId: number, node: any) {
   const config = node.config && typeof node.config === 'object' ? node.config : {};
 
   if (node.stage === 'content_produce') {
-    const contentTask = await createContentTaskForNode(userId, node, config);
+    const plan = await planContentTasksForNode(userId, node, config);
+    if (plan.legacy) {
+      const contentTask = plan.task;
+      return {
+        content_produce: {
+          content_task_id: contentTask.id,
+          task_key: contentTask.task_key,
+          name: contentTask.name,
+          note: '已生成待制作任务，需在本机「内容生产」完成渲染后才会产生可发布内容',
+        },
+      };
+    }
     return {
       content_produce: {
-        content_task_id: contentTask.id,
-        task_key: contentTask.task_key,
-        name: contentTask.name,
-        note: '已生成待制作任务，需在本机「内容生产」完成渲染后才会产生可发布内容',
+        tasks: plan.planned,
+        note: '已写入选中任务的生产条数，需在本机「内容生产」完成渲染后才会产生可发布内容',
       },
     };
   }
@@ -735,29 +862,23 @@ async function executeStage(userId: number, node: any) {
     return { exposure: { task_id: (result as any).task?.id } };
   }
 
+  if (node.stage === 'dm_watch') {
+    const accountIds = Array.isArray(config.account_ids)
+      ? config.account_ids.map(Number).filter(Boolean)
+      : [];
+    if (accountIds.length === 0) throw new Error('私信值守节点未选择值守账号');
+    const interval = Math.max(3, Math.min(180, Number(config.interval_minutes) || 10));
+    const updated = await enableWatchForAccounts(userId, accountIds, interval);
+    return { dm_watch: { account_ids: updated, interval_minutes: interval } };
+  }
+
   if (node.stage === 'wecom_reception') {
     const accountIds = Array.isArray(config.account_ids)
       ? config.account_ids.map(Number).filter(Boolean)
       : [];
     if (accountIds.length === 0) throw new Error('微信承接节点未选择值守账号');
     const interval = Math.max(3, Math.min(180, Number(config.interval_minutes) || 10));
-    const updated: number[] = [];
-    for (const accountId of accountIds) {
-      // 账号可能还没有值守记录，直接 upsert，避免综合任务因缺行失败
-      const upserted = await query(
-        `INSERT INTO growth_watch_state (account_id, user_id, enabled, interval_minutes, status, updated_at)
-         SELECT pa.id, $1, TRUE, $3, 'idle', NOW()
-         FROM platform_auth pa
-         WHERE pa.id = $2 AND pa.user_id = $1::text AND pa.platform_type = 'growth'
-         ON CONFLICT (account_id) DO UPDATE SET
-           enabled = TRUE, interval_minutes = EXCLUDED.interval_minutes,
-           status = 'idle', error_msg = NULL, updated_at = NOW()
-         RETURNING account_id`,
-        [userId, accountId, interval],
-      );
-      if (!upserted.rows[0]) throw new Error(`账号 #${accountId} 不存在或不属于当前用户`);
-      updated.push(accountId);
-    }
+    const updated = await enableWatchForAccounts(userId, accountIds, interval);
     if (config.welcome_rule_id) {
       await query(
         `UPDATE growth_wecom_welcome_rule SET enabled = TRUE WHERE id = $1 AND user_id = $2`,
