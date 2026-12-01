@@ -179,7 +179,27 @@ function makeCommentKey(input: GrowthCommentInput): string {
 
 /* ---------------- 账号 ---------------- */
 
+/**
+ * 自愈：设备已绑定业务员时，设备上的获客账号统一归属该业务员。
+ * 兼容历史数据：早期账号只绑定了运行设备、未写 growth_agent_id，或设备改绑后账号未同步。
+ */
+async function repairGrowthAccountAgents(userId: number) {
+  await query(
+    `UPDATE platform_auth pa
+     SET growth_agent_id = d.agent_id
+     FROM growth_device d
+     WHERE pa.user_id = $1::text
+       AND pa.platform_type = 'growth'
+       AND pa.run_device_id = d.machine_id
+       AND d.user_id = $1::int
+       AND d.agent_id IS NOT NULL
+       AND (pa.growth_agent_id IS NULL OR pa.growth_agent_id <> d.agent_id)`,
+    [userId],
+  );
+}
+
 export async function listGrowthAccounts(userId: number) {
+  await repairGrowthAccountAgents(userId);
   const result = await query(
     `SELECT pa.id, pa.platform, pa.account_name, pa.avatar_url, pa.status, pa.health_status,
             pa.daily_limit, pa.last_query_count, pa.last_used_at, pa.created_at,
@@ -484,6 +504,7 @@ async function claimAccountForDevice(
 /* ---------------- 业务员智能体 ---------------- */
 
 export async function listGrowthAgents(userId: number) {
+  await repairGrowthAccountAgents(userId);
   const agents = await query(
     `SELECT a.*,
             (SELECT COUNT(*)::int FROM platform_auth pa
