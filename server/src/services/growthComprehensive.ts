@@ -691,9 +691,20 @@ function stringValue(value: any, max = 500): string {
   return String(value || '').trim().slice(0, max);
 }
 
+/** 评论筛选条件：只保留当前支持的意向分与包含/排除词 */
+function commentFiltersOf(config: any) {
+  const raw = config?.filters && typeof config.filters === 'object' ? config.filters : {};
+  return {
+    min_score: Math.max(0, Math.min(100, Number(raw.min_score) || 0)),
+    include_words: stringList(raw.include_words),
+    exclude_words: stringList(raw.exclude_words),
+  };
+}
+
 /** 评论节点内联配置签名：配置变化时重新生成任务，避免循环节点反复建任务 */
-function commentConfigSignature(config: any): string {
+function commentConfigSignature(config: any, node: any): string {
   const payload = {
+    node_title: stringValue(node?.title, 128),
     name: stringValue(config?.name, 128),
     target_type: config?.target_type === 'video' ? 'video' : 'search',
     target_url: stringValue(config?.target_url, 500),
@@ -702,12 +713,10 @@ function commentConfigSignature(config: any): string {
     scope_industry: stringValue(config?.scope_industry, 128),
     scope_region: stringValue(config?.scope_region, 128),
     needs: stringValue(config?.needs, 1000),
-    video_limit: Number(config?.video_limit) || 10,
-    comments_per_video: Number(config?.comments_per_video) || 50,
     max_comments: Number(config?.max_comments) || 100,
     auto_dm: config?.auto_dm !== false,
     require_confirm: config?.require_confirm === true,
-    filters: config?.filters && typeof config.filters === 'object' ? config.filters : {},
+    filters: commentFiltersOf(config),
   };
   return crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex');
 }
@@ -721,18 +730,18 @@ async function resolveCommentTaskForNode(userId: number, node: any, config: any)
     return taskId;
   }
 
-  const name = stringValue(config?.name, 128);
-  if (!name) throw new Error('评论节点未填写任务名称');
+  // 节点内不再填写任务名称，用节点标题生成稳定名称
+  const name = stringValue(config?.name, 128) || `${stringValue(node?.title, 64) || '综合任务'}-评论截流`;
   const targetType = config?.target_type === 'video' ? 'video' : 'search';
   const targetUrl = stringValue(config?.target_url, 500);
   const keywords = stringList(config?.keywords);
   const benchmarks = stringList(config?.benchmarks);
   if (targetType === 'video' && !targetUrl) throw new Error('评论节点未填写目标视频链接');
   if (targetType === 'search' && keywords.length === 0 && benchmarks.length === 0) {
-    throw new Error('评论节点至少填写一个关键词或对标账号');
+    throw new Error('评论节点至少填写一个视频搜索关键词或对标账号');
   }
 
-  const signature = commentConfigSignature(config);
+  const signature = commentConfigSignature(config, node);
   const reusableId = Number(config?.inline_task_id) || 0;
   if (reusableId && config?.inline_sig === signature) {
     const exists = await query(
@@ -744,6 +753,7 @@ async function resolveCommentTaskForNode(userId: number, node: any, config: any)
 
   const videoLimit = Math.max(1, Math.min(50, Number(config?.video_limit) || 10));
   const perVideo = Math.max(10, Math.min(200, Number(config?.comments_per_video) || 50));
+  const maxComments = Math.max(1, Math.min(2000, Number(config?.max_comments) || 100));
   const created = await createCommentTask(userId, {
     name,
     target_type: targetType,
@@ -756,12 +766,9 @@ async function resolveCommentTaskForNode(userId: number, node: any, config: any)
     search_mode: benchmarks.length > 0 ? 'mixed' : 'keyword',
     video_limit: videoLimit,
     comments_per_video: perVideo,
-    max_comments:
-      targetType === 'video'
-        ? Math.max(1, Math.min(2000, Number(config?.max_comments) || 100))
-        : videoLimit * perVideo,
+    max_comments: maxComments,
     auto_dm: config?.auto_dm !== false,
-    filters: config?.filters && typeof config.filters === 'object' ? config.filters : {},
+    filters: commentFiltersOf(config),
     require_confirm: config?.require_confirm === true,
   });
   if ('error' in created) throw new Error(String(created.error));
