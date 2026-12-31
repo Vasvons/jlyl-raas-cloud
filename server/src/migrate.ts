@@ -4011,6 +4011,19 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS source VARCHAR(16) DEFAULT 'manual'`);
     await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS lead_id BIGINT`);
 
+    // v2.17.36 独立测试模式：用户级测试开关 + 测试数据标记（私信强制草稿、Worker 不领取）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_user_setting (
+        user_id INTEGER PRIMARY KEY,
+        test_mode BOOLEAN NOT NULL DEFAULT FALSE,
+        test_max_comments INTEGER NOT NULL DEFAULT 50,
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`ALTER TABLE growth_comment_task ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`ALTER TABLE growth_dm_task ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE`);
+
     // v1.4 业务员智能体：人设/话术 + 分管账号 + 任务按业务员下发
     await client.query(`
       CREATE TABLE IF NOT EXISTS growth_agent (

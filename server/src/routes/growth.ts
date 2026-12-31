@@ -9,6 +9,9 @@ import { authMiddleware } from '../auth';
 import {
   listGrowthAccounts,
   getGrowthAccountStorageState,
+  getGrowthTestMode,
+  setGrowthTestMode,
+  clearGrowthTestData,
   createGrowthAccount,
   updateGrowthAccount,
   deleteGrowthAccount,
@@ -240,6 +243,33 @@ router.get('/accounts/:id/storage-state', async (req, res) => {
   try {
     const data = await getGrowthAccountStorageState(getUserId(req), Number(req.params.id));
     if (!data) return fail(res, '账号不存在', 404);
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/test-mode', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await getGrowthTestMode(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/test-mode', async (req, res) => {
+  try {
+    const { test_mode, test_max_comments } = req.body || {};
+    const data = await setGrowthTestMode(getUserId(req), { test_mode, test_max_comments });
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/test-data/clear', async (req, res) => {
+  try {
+    const data = await clearGrowthTestData(getUserId(req));
     res.json({ code: 200, data });
   } catch (err: any) {
     fail(res, err.message, 500);

@@ -13,7 +13,7 @@
  */
 import crypto from 'crypto';
 import { pool, query } from '../db';
-import { claimCommentTask, createCommentTask, createGrowthExposureTask } from './growthRepository';
+import { claimCommentTask, createCommentTask, createGrowthExposureTask, getGrowthTestMode } from './growthRepository';
 import { createGroupTask, createMomentTask } from './growthWecom';
 
 export type NodeType = 'single' | 'loop' | 'trigger';
@@ -938,6 +938,10 @@ export async function runComprehensiveNode(
   const node = nodeRes.rows[0];
   if (!node) return { error: '节点不存在' as const };
 
+  if (trigger === 'schedule' && node.node_type === 'loop' && (await getGrowthTestMode(userId)).test_mode) {
+    return { skipped: true, reason: '测试模式下循环节点不自动执行' };
+  }
+
   const runId = await recordRun(userId, taskId, nodeId, 'materialize', 'running', { trigger });
   try {
     const detail = await executeStage(userId, node);
@@ -1044,7 +1048,13 @@ export async function runDueComprehensiveNodes() {
   const tasksRes = await query(
     `SELECT * FROM growth_comprehensive_task WHERE status = 'active' ORDER BY id ASC LIMIT 200`,
   );
+  const testModeCache = new Map<number, boolean>();
   for (const task of tasksRes.rows) {
+    const uid = Number(task.user_id);
+    if (!testModeCache.has(uid)) {
+      testModeCache.set(uid, (await getGrowthTestMode(uid)).test_mode);
+    }
+    const isTestUser = Boolean(testModeCache.get(uid));
     const nodesRes = await query(
       `SELECT * FROM growth_comprehensive_node WHERE task_id = $1 ORDER BY seq ASC`,
       [task.id],
@@ -1055,6 +1065,7 @@ export async function runDueComprehensiveNodes() {
         continue;
       }
       if (node.node_type !== 'loop') continue;
+      if (isTestUser) continue;
       if (!['pending', 'failed', 'draft'].includes(node.status)) continue;
       const due = !node.next_run_at || new Date(node.next_run_at).getTime() <= Date.now();
       if (!due) continue;

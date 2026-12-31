@@ -246,6 +246,102 @@ export async function getGrowthAccountStorageState(userId: number, accountId: nu
   return { ...row, account_proxy: proxy };
 }
 
+/* ---------------- 独立测试模式（私信硬隔离 + 小样本限量 + 测试数据标记） ---------------- */
+
+export const GROWTH_TEST_DEFAULT_MAX_COMMENTS = 50;
+
+export async function getGrowthTestMode(userId: number): Promise<{ test_mode: boolean; test_max_comments: number }> {
+  const result = await query(
+    `SELECT test_mode, test_max_comments FROM growth_user_setting WHERE user_id = $1`,
+    [userId],
+  );
+  const row = result.rows[0];
+  return {
+    test_mode: Boolean(row?.test_mode),
+    test_max_comments: Math.max(
+      1,
+      Math.min(100, Number(row?.test_max_comments) || GROWTH_TEST_DEFAULT_MAX_COMMENTS),
+    ),
+  };
+}
+
+export async function setGrowthTestMode(
+  userId: number,
+  input: { test_mode?: boolean; test_max_comments?: number },
+) {
+  const current = await getGrowthTestMode(userId);
+  const nextTest = input.test_mode !== undefined ? Boolean(input.test_mode) : current.test_mode;
+  const nextMax = Math.max(
+    1,
+    Math.min(
+      100,
+      Number(input.test_max_comments !== undefined ? input.test_max_comments : current.test_max_comments) ||
+        GROWTH_TEST_DEFAULT_MAX_COMMENTS,
+    ),
+  );
+  await query(
+    `INSERT INTO growth_user_setting (user_id, test_mode, test_max_comments, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       test_mode = EXCLUDED.test_mode,
+       test_max_comments = EXCLUDED.test_max_comments,
+       updated_at = NOW()`,
+    [userId, nextTest, nextMax],
+  );
+  // 开启测试模式时把存量已批准但未发送的私信退回待确认草稿，防止开启前批准的任务被发出去
+  if (nextTest) {
+    await query(
+      `UPDATE growth_dm_task SET status = 'pending_approval', updated_at = NOW()
+       WHERE user_id = $1 AND status = 'approved'`,
+      [userId],
+    );
+  }
+  await auditGrowth(userId, 'test_mode.update', 'growth_user_setting', userId, {
+    test_mode: nextTest,
+    test_max_comments: nextMax,
+  });
+  return { test_mode: nextTest, test_max_comments: nextMax };
+}
+
+/** 一键清空测试数据：只删 is_test=true 的评论与私信草稿，任务模板保留并恢复正常标记 */
+export async function clearGrowthTestData(userId: number) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const dmDel = await client.query(
+      `DELETE FROM growth_dm_task WHERE user_id = $1 AND is_test = TRUE`,
+      [userId],
+    );
+    await client.query(
+      `UPDATE growth_dm_task SET comment_id = NULL
+       WHERE user_id = $1 AND comment_id IN (SELECT id FROM growth_comment WHERE user_id = $1 AND is_test = TRUE)`,
+      [userId],
+    );
+    const commentDel = await client.query(
+      `DELETE FROM growth_comment WHERE user_id = $1 AND is_test = TRUE`,
+      [userId],
+    );
+    await client.query(
+      `UPDATE growth_comment_task SET is_test = FALSE WHERE user_id = $1 AND is_test = TRUE`,
+      [userId],
+    );
+    await client.query('COMMIT');
+    await auditGrowth(userId, 'test_data.clear', 'growth', userId, {
+      deleted_comments: commentDel.rowCount || 0,
+      deleted_dm_tasks: dmDel.rowCount || 0,
+    });
+    return {
+      deleted_comments: commentDel.rowCount || 0,
+      deleted_dm_tasks: dmDel.rowCount || 0,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /* ---------------- 运行设备（每台电脑的账号上限 / 独占租约） ---------------- */
 
 /** 设备超过该时长无心跳即视为离线 */
@@ -1017,16 +1113,26 @@ export async function createCommentTask(
     poolMode = true;
   }
 
+  const testCfg = await getGrowthTestMode(userId);
   const batchId = poolMode ? null : crypto.randomUUID();
   const tasks: any[] = [];
   const insertTask = async (accountId: number | null) => {
+    const videoLimit = testCfg.test_mode
+      ? Math.min(Math.max(1, Number(input.video_limit) || 3), 3)
+      : Math.max(1, Math.min(50, Number(input.video_limit) || 10));
+    const perVideo = testCfg.test_mode
+      ? Math.min(Math.max(5, Number(input.comments_per_video) || 20), 20)
+      : Math.max(10, Math.min(200, Number(input.comments_per_video) || 50));
+    const maxComments = testCfg.test_mode
+      ? Math.min(Math.max(1, Number(input.max_comments) || testCfg.test_max_comments), testCfg.test_max_comments)
+      : Math.max(1, Math.min(2000, Number(input.max_comments) || 300));
     const result = await query(
       `INSERT INTO growth_comment_task
          (user_id, name, target_type, target_url, keyword, keywords, benchmarks,
           scope_industry, scope_region, needs, search_mode, video_limit, comments_per_video,
           ai_profile, account_id, agent_id, batch_id, max_comments, auto_dm, status,
-          filters, require_confirm)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+          filters, require_confirm, is_test)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
        RETURNING *`,
       [
         userId,
@@ -1040,17 +1146,18 @@ export async function createCommentTask(
         input.scope_region || null,
         input.needs || null,
         input.search_mode || 'keyword',
-        Math.max(1, Math.min(50, Number(input.video_limit) || 10)),
-        Math.max(10, Math.min(200, Number(input.comments_per_video) || 50)),
+        videoLimit,
+        perVideo,
         input.ai_profile ? JSON.stringify(input.ai_profile) : null,
         accountId,
         agentId,
         batchId,
-        Math.max(1, Math.min(2000, Number(input.max_comments) || 300)),
+        maxComments,
         input.auto_dm !== false,
         poolMode ? 'pool' : 'draft',
         JSON.stringify(input.filters || {}),
-        input.require_confirm === true,
+        testCfg.test_mode ? true : input.require_confirm === true,
+        testCfg.test_mode,
       ],
     );
     tasks.push(result.rows[0]);
@@ -2074,13 +2181,14 @@ export async function runGrowthActivationTask(userId: number, taskId: number) {
   );
   let created = 0;
   for (const lead of leadsRes.rows) {
-    const content = renderActivationContent(task.content_template, lead);
+    const testModeOn = (await getGrowthTestMode(userId)).test_mode;
+  const content = renderActivationContent(task.content_template, lead);
     if (!content) continue;
     await query(
       `INSERT INTO growth_dm_task
          (user_id, lead_id, lead_name, lead_profile_url, platform, account_id, content,
-          status, source, agent_id, activation_task_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending_approval','activate',$8,$9)`,
+          status, source, agent_id, activation_task_id, is_test)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending_approval','activate',$8,$9,$10)`,
       [
         userId,
         lead.id,
@@ -2091,6 +2199,7 @@ export async function runGrowthActivationTask(userId: number, taskId: number) {
         content,
         lead.agent_id || task.agent_id || null,
         task.id,
+        testModeOn,
       ],
     );
     created += 1;
@@ -2211,6 +2320,7 @@ async function refreshActivationTaskStatus(userId: number, activationTaskId: num
 
 export async function dequeueCommentTask(userId: number, machineId: string) {
   if (machineId) await ensureGrowthDevice(userId, machineId);
+  const testCfg = await getGrowthTestMode(userId);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -2325,6 +2435,18 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
       account_proxy: proxy,
       rhythm_min_sec: Number(cand.rhythm_min_sec) || 0,
       rhythm_max_sec: Number(cand.rhythm_max_sec) || 0,
+      ...(testCfg.test_mode
+        ? {
+            is_test_runtime: true,
+            max_comments: Math.min(
+              Math.max(1, Number(row.max_comments) || testCfg.test_max_comments),
+              testCfg.test_max_comments,
+            ),
+            video_limit: Math.min(Math.max(1, Number(row.video_limit) || 3), 3),
+            comments_per_video: Math.min(Math.max(5, Number(row.comments_per_video) || 20), 20),
+            require_confirm: true,
+          }
+        : {}),
     };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -2387,12 +2509,13 @@ async function maybeAutoQueueDm(
 
   // 开场白优先用业务员的自我介绍，体现该业务员的风格与话术
   const content = String(agentIntro || '').trim() || scored.opening;
-  const nextStatus = task.require_confirm === true ? 'pending_approval' : 'approved';
+  const isTest = Boolean(task.is_test);
+  const nextStatus = isTest ? 'pending_approval' : task.require_confirm === true ? 'pending_approval' : 'approved';
   await client.query(
     `INSERT INTO growth_dm_task
-       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id)
-     VALUES ($1,$2,$3,$4,'dy',$5,$6,$7,'auto',$8)`,
-    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, content, nextStatus, task.agent_id || null],
+       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id, is_test)
+     VALUES ($1,$2,$3,$4,'dy',$5,$6,$7,'auto',$8,$9)`,
+    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, content, nextStatus, task.agent_id || null, isTest],
   );
   await client.query(
     `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2`,
@@ -2421,6 +2544,12 @@ export async function completeCommentTask(
       return null;
     }
     const task = taskRow.rows[0];
+    const testRes = await client.query(
+      `SELECT test_mode FROM growth_user_setting WHERE user_id = $1`,
+      [userId],
+    );
+    const runIsTest = Boolean(task.is_test) || Boolean(testRes.rows[0]?.test_mode);
+    task.is_test = runIsTest;
 
     // v3.0 领取制：优先按 claim_id 定位执行记录；兼容旧协议时取最近 running 的领取
     let claim: any = null;
@@ -2485,8 +2614,8 @@ export async function completeCommentTask(
              (user_id, task_id, account_id, platform, video_url, video_title, source_keyword, comment_key,
               author_name, author_avatar, author_profile_url, content, like_count, reply_count,
               region, comment_time, intent_score, intent_level, matched_keywords, demand_summary,
-              contact_phone, contact_wechat)
-           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+              contact_phone, contact_wechat, is_test)
+           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
            ON CONFLICT (user_id, platform, comment_key)
            DO UPDATE SET
              task_id = EXCLUDED.task_id,
@@ -2526,6 +2655,7 @@ export async function completeCommentTask(
             scored.summary,
             contact.phone || null,
             contact.wechat || null,
+            runIsTest,
           ],
         );
         const row = result.rows[0];
@@ -2650,6 +2780,9 @@ export async function createDmTask(
   const comment = commentResult.rows[0];
   if (!comment) return { error: '评论不存在' as const };
 
+  const testCfg = await getGrowthTestMode(userId);
+  const isTest = testCfg.test_mode || Boolean(comment.is_test);
+
   const existing = await query(
     `SELECT * FROM growth_dm_task
      WHERE user_id = $1 AND comment_id = $2 AND status IN ('pending_approval','approved','sending','sent')
@@ -2663,10 +2796,10 @@ export async function createDmTask(
   const accountId = input.account_id || comment.task_account_id || null;
   const result = await query(
     `INSERT INTO growth_dm_task
-       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status)
-     VALUES ($1,$2,$3,$4,'dy',$5,$6,'pending_approval')
+       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, is_test)
+     VALUES ($1,$2,$3,$4,'dy',$5,$6,'pending_approval',$7)
      RETURNING *`,
-    [userId, commentId, comment.author_name || '抖音用户', comment.author_profile_url || '', accountId, content],
+    [userId, commentId, comment.author_name || '抖音用户', comment.author_profile_url || '', accountId, content, isTest],
   );
   await query(
     `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2`,
@@ -2696,6 +2829,10 @@ export async function approveDmTask(userId: number, taskId: number) {
   );
   const task = taskResult.rows[0];
   if (!task) return { error: '任务不存在' as const };
+  if (task.is_test) return { error: '测试模式生成的私信草稿不可批准发送（请先清空测试数据）' as const };
+  if ((await getGrowthTestMode(userId)).test_mode) {
+    return { error: '测试模式已开启，禁止批准发送私信；如需正式发送请先关闭测试模式' as const };
+  }
   if (task.status !== 'pending_approval') return { error: `当前状态不可确认：${task.status}` as const };
   if (!task.account_id) return { error: '未绑定发送账号' as const };
 
@@ -2733,6 +2870,8 @@ export async function cancelDmTask(userId: number, taskId: number) {
 
 /** 桌面端领取私信任务（含账号登录态与代理） */
 export async function dequeueDmTask(userId: number, machineId = '') {
+  // 测试模式硬隔离：任何版本 Worker 都领不到私信任务
+  if ((await getGrowthTestMode(userId)).test_mode) return null;
   if (machineId) await ensureGrowthDevice(userId, machineId);
   const client = await pool.connect();
   try {
@@ -2764,7 +2903,7 @@ export async function dequeueDmTask(userId: number, machineId = '') {
        LEFT JOIN growth_action_usage u ON u.user_id = d.user_id AND u.account_id = d.account_id
          AND u.action = 'dm_send' AND u.usage_date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date
        LEFT JOIN growth_account_guard g ON g.account_id = d.account_id
-       WHERE d.status = 'approved' AND d.user_id = $1
+       WHERE d.status = 'approved' AND d.is_test IS NOT TRUE AND d.user_id = $1
          AND d.account_id IS NOT NULL
          AND a.platform_type = 'growth'
          AND COALESCE(a.health_status, 'normal') = 'normal'
@@ -3219,12 +3358,14 @@ export async function createLeadReplyTask(userId: number, leadId: number, conten
     return { error: `该账号今日私信已达上限（${dailyLimit} 条）` as const };
   }
 
+  const testCfg = await getGrowthTestMode(userId);
+  const replyStatus = testCfg.test_mode ? 'pending_approval' : 'approved';
   const result = await query(
     `INSERT INTO growth_dm_task
-       (user_id, comment_id, lead_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id)
-     VALUES ($1,$2,$3,$4,$5,'dy',$6,$7,'approved','reply',$8)
+       (user_id, comment_id, lead_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id, is_test)
+     VALUES ($1,$2,$3,$4,$5,'dy',$6,$7,$8,'reply',$9,$10)
      RETURNING *`,
-    [userId, lead.comment_id || null, lead.id, lead.user_name || '抖音用户', lead.profile_url, lead.account_id, text, lead.agent_id || null],
+    [userId, lead.comment_id || null, lead.id, lead.user_name || '抖音用户', lead.profile_url, lead.account_id, text, replyStatus, lead.agent_id || null, testCfg.test_mode],
   );
   return { task: result.rows[0] };
 }
