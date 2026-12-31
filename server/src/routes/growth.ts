@@ -626,6 +626,10 @@ router.post('/comment-tasks', async (req, res) => {
     if (!name || !String(name).trim()) return fail(res, '请填写任务名称');
     const type = target_type || 'search';
     if (type === 'video' && !target_url) return fail(res, '请填写目标视频链接');
+    if (type === 'account') {
+      const bm = Array.isArray(benchmarks) ? benchmarks.filter((x: any) => String(x || '').trim()) : [];
+      if (bm.length === 0) return fail(res, '请至少填写一个监控账号（主页链接、昵称或抖音号）');
+    }
     if (type === 'search') {
       const kw = Array.isArray(keywords) ? keywords.filter(Boolean) : [];
       const bm = Array.isArray(benchmarks) ? benchmarks.filter(Boolean) : [];
@@ -1341,7 +1345,7 @@ router.put('/watch-states/:accountId', async (req, res) => {
 /* ---------------- 值守：AI 简单问题自动回复 ---------------- */
 
 interface LeadReplyDecision {
-  mode: 'reply' | 'handoff';
+  mode: 'reply' | 'handoff' | 'error';
   reply: string;
   reason: string;
 }
@@ -1355,12 +1359,13 @@ async function decideLeadReply(
     getEnterpriseKnowledges(userId),
     getDefaultModelConfig(userId),
   ]);
+  // 模型未配置/欠费/网络异常属于「系统侧不可用」，绝不能当成客户复杂问题把 stage 锁成 human
   if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
-    return { mode: 'handoff', reply: '', reason: '未配置可用 AI 模型' };
+    return { mode: 'error', reply: '', reason: '未配置可用 AI 模型（跳过本轮自动回复，不转人工锁定）' };
   }
   let apiKey = '';
   try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }
-  if (!apiKey) return { mode: 'handoff', reply: '', reason: 'AI KEY 无效' };
+  if (!apiKey) return { mode: 'error', reply: '', reason: 'AI KEY 无效（跳过本轮自动回复，不转人工锁定）' };
 
   // 账号归属业务员时，回复必须符合该业务员的人设与话术风格
   const agent = lead.account_id ? await getGrowthAgentForAccount(userId, lead.account_id) : null;
@@ -1418,7 +1423,7 @@ async function decideLeadReply(
       timeout: 25000,
     });
     const parsed = extractJson(result.content || '');
-    if (!parsed) return { mode: 'handoff', reply: '', reason: 'AI 输出无法解析' };
+    if (!parsed) return { mode: 'error', reply: '', reason: 'AI 输出无法解析（跳过本轮，不转人工锁定）' };
     const mode: 'reply' | 'handoff' = parsed.mode === 'reply' ? 'reply' : 'handoff';
     let reply = String(parsed.reply || '').trim();
     if (mode === 'reply') {
@@ -1430,7 +1435,7 @@ async function decideLeadReply(
     }
     return { mode, reply, reason: String(parsed.reason || '') };
   } catch (err: any) {
-    return { mode: 'handoff', reply: '', reason: `AI 调用失败：${err.message}` };
+    return { mode: 'error', reply: '', reason: `AI 调用失败：${err.message}（跳过本轮，不转人工锁定）` };
   }
 }
 
@@ -1469,9 +1474,10 @@ router.post('/worker/watch/:accountId/inbound', async (req, res) => {
       if (decision.mode === 'reply') {
         const created = await createLeadReplyTask(userId, lead.id, decision.reply);
         if ('task' in created && created.task.status === 'approved') autoReplied += 1;
-      } else {
+      } else if (decision.mode === 'handoff') {
         await updateGrowthLead(userId, lead.id, { stage: 'human' });
       }
+      // decision.mode === 'error'（模型欠费/超时/解析异常）：不改 stage，保持线索可被后续自动回复
     }
     res.json({
       code: 200,

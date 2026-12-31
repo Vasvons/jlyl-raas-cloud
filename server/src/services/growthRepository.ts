@@ -1608,7 +1608,18 @@ export async function createCommentTask(
         JSON.stringify({
           ...(input.filters || {}),
           ...(normalizeIntentLevels(input.filters?.intent_levels) ? { intent_levels: normalizeIntentLevels(input.filters?.intent_levels) } : {}),
-          comment_days: Math.max(0, Math.min(365, Number(input.filters?.comment_days) || 0)),
+          comment_days:
+            input.filters?.comment_days !== undefined
+              ? Math.max(0, Math.min(365, Number(input.filters.comment_days) || 0))
+              : input.target_type === 'account' ? 3 : 0,
+          ...((input.target_type || 'search') === 'account'
+            ? {
+                account_video_count: Math.max(1, Math.min(15, Number(input.filters?.account_video_count) || 5)),
+                recheck_hours: [0, 6, 12, 24].includes(Number(input.filters?.recheck_hours))
+                  ? Number(input.filters?.recheck_hours)
+                  : input.filters?.recheck_hours !== undefined ? Math.max(0, Math.min(168, Number(input.filters.recheck_hours) || 0)) : 24,
+              }
+            : {}),
         }),
         testCfg.test_mode ? true : input.require_confirm === true,
         testCfg.test_mode,
@@ -1810,6 +1821,27 @@ export async function claimCommentTask(
   } finally {
     client.release();
   }
+}
+
+/**
+ * 指定账号监控任务（target_type='account'）自动循环调度：
+ * 每 60 秒由调度器调用，把到达巡检间隔（默认每 24 小时，filters.recheck_hours 可配 0=仅执行一次）且已执行完毕的领取记录重新放回队列。
+ * 实际是否执行仍由 dequeueCommentTask 的设备归属、账号健康度、活跃时段（默认 08:00~23:00）、最小间隔与每日次数上限共同把关。
+ */
+export async function rescheduleAccountMonitorClaims(): Promise<number> {
+  const r = await query(
+    `UPDATE growth_comment_claim c
+     SET status = 'claimed', error_msg = NULL, updated_at = NOW()
+     FROM growth_comment_task t
+     WHERE t.id = c.task_id
+       AND t.user_id = c.user_id
+       AND t.target_type = 'account'
+       AND c.status IN ('done', 'failed')
+       AND COALESCE(NULLIF(t.filters->>'recheck_hours', '')::numeric, 24) > 0
+       AND COALESCE(c.last_run_at, c.claimed_at)
+           <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - (COALESCE(NULLIF(t.filters->>'recheck_hours', '')::numeric, 24) * INTERVAL '1 hour')`,
+  );
+  return Number(r.rowCount) || 0;
 }
 
 /** v3.0 领取记录列表（可按设备 / 业务员 / 模板筛选） */
@@ -3209,7 +3241,8 @@ export async function completeCommentTask(
           );
         }
 
-        touchedCommentIds.push(Number(row.id));
+        // 仅新入库的线索进入 AI 精判队列，避免指定账号每日巡检回写已存在评论时反复精判浪费模型额度
+        if (row.inserted) touchedCommentIds.push(Number(row.id));
         // 配额优先策略：开启 AI 精判时先不入队，等 AI 精判出 A 级后再统一分配配额（杜绝规则虚高分抢占位置）；
         // 未开启 AI 时直接按本地行业语义评分入队（默认仅 A 级最高意向，B 级留作人工备选）。
         if (!aiIntentEnabled) {

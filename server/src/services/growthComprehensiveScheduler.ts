@@ -6,7 +6,7 @@
  *  - 触发节点按条件评估（好友通过 / 线索回信 / 新评论线索）
  */
 import { runDueComprehensiveNodes } from './growthComprehensive';
-import { runAllUsersLeadRetentionCleanup } from './growthRepository';
+import { runAllUsersLeadRetentionCleanup, rescheduleAccountMonitorClaims } from './growthRepository';
 
 let timer: NodeJS.Timeout | null = null;
 let running = false;
@@ -17,6 +17,13 @@ async function tick() {
   running = true;
   try {
     await runDueComprehensiveNodes();
+    // 指定账号监控任务：每 60 秒检查一次是否有到达自动巡检周期（默认 24h）的已完成领取记录，重新入队
+    try {
+      const requeued = await rescheduleAccountMonitorClaims();
+      if (requeued > 0) console.log(`[AccountMonitor] ${requeued} 个指定账号巡检任务已按周期重新加入采集队列`);
+    } catch (e: any) {
+      console.warn('[AccountMonitor] 周期重排异常:', e?.message || e);
+    }
     // 线索保留期限自动清理：首次启动延迟约 2 分钟后执行一次，之后每 6 小时执行一次
     const now = Date.now();
     if (lastRetentionRunAt === 0) lastRetentionRunAt = now - 5 * 60 * 1000;
