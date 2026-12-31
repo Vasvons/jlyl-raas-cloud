@@ -10,6 +10,7 @@ import crypto from 'crypto';
 import { extractContactInfo, loadBlacklistSet, auditGrowth } from './growthAdvanced';
 import { chatCompletion } from './content/aiClient';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
+import { analyzeSemanticIntent, resolveIntentLibrary } from './growthIntent';
 
 /* ---------------- 类型 ---------------- */
 
@@ -235,57 +236,110 @@ function matchNonOverlappingWords(text: string, words: string[]): string[] {
   return words.filter((w) => hitSet.has(w));
 }
 
-export function scoreGrowthComment(content: string, scope?: GrowthScopeContext): GrowthCommentScore {
+export interface IntentCustomExamples {
+  customHigh?: string[];
+  customNegative?: string[];
+}
+
+/**
+ * 评论意向打分（v2.18.0 语义版）：使用行业例句库 + 近义识别 + 语气句式语义判别（growthIntent.ts），
+ * 不再单纯按关键词累加分数，避免「陈述句/价格吐槽/夸赞」误判 A 级抢占私信配额。
+ */
+export function scoreGrowthComment(
+  content: string,
+  scope?: GrowthScopeContext,
+  custom?: IntentCustomExamples,
+): GrowthCommentScore {
+  const r = analyzeSemanticIntent(content, {
+    industry: scope?.industry,
+    needs: scope?.needs,
+    customHigh: custom?.customHigh,
+    customNegative: custom?.customNegative,
+  });
+  // 挑出正文中真实出现的命中片段供前端高亮（不把「询价问价」这类标签词放进正文高亮）
   const text = String(content || '');
-  const extra = String(scope?.extraContext || '');
-  let score = 0;
-  const matched: string[] = [];
-  for (const rule of INTENT_RULES) {
-    if (rule.words.some((w) => text.includes(w))) {
-      score += rule.weight;
-      matched.push(rule.tag);
-    }
-  }
+  const textHits = (r.matched || []).filter((m) => m && text.includes(m)).slice(0, 4);
+  const tagKeywords: Record<string, string[]> = {
+    '询价问价': ['多少钱', '价格', '报价', '怎么卖', '费用', '便宜', '优惠'],
+    '合作加盟意向': ['合作', '加盟', '代理'],
+    '合作加盟': ['合作', '加盟', '代理'],
+    '直接购买/咨询意向': ['我想买', '我要买', '想买', '求链接', '求购'],
+    '业务可行性': ['能做吗', '可以做吗', '怎么做', '定制', '接单'],
+    '具体业务咨询': ['咨询', '怎么做'],
+  };
+  const kwHits = (tagKeywords[r.matched?.[0] || ''] || []).filter((w) => text.includes(w));
+  const matched = Array.from(new Set([...kwHits, ...textHits])).slice(0, 5);
+  return {
+    score: r.score,
+    level: r.level,
+    matched: matched.length ? matched : [],
+    summary: `${r.level} 级（${r.score}分）· ${r.intentTag}：${r.reason}`,
+    opening: r.opening,
+  };
+}
 
-  // 需求描述命中：每个有效需求词 +15（最多计 3 个，最高 +45），标签只记一次
-  const needWords = extractScopeNeedWords(scope?.needs || '');
-  const hitNeeds = matchNonOverlappingWords(text, needWords);
-  if (hitNeeds.length > 0) {
-    score += Math.min(hitNeeds.length, 3) * 15;
-    matched.push('需求匹配');
-  }
+/** 读取用户自定义意向例句库与自动私信最低意向等级 */
+export async function getGrowthIntentRuleConfig(userId: number) {
+  const r = await query(`SELECT auto_dm_min_level, custom_high_examples, custom_negative_examples FROM growth_user_setting WHERE user_id = $1`, [userId]);
+  const row = r.rows[0] || {};
+  const customHigh = Array.isArray(row.custom_high_examples) ? row.custom_high_examples : [];
+  const customNegative = Array.isArray(row.custom_negative_examples) ? row.custom_negative_examples : [];
+  const generalLib = resolveIntentLibrary({});
+  return {
+    auto_dm_min_level: row.auto_dm_min_level === 'B' ? 'B' : 'A',
+    custom_high_examples: customHigh,
+    custom_negative_examples: customNegative,
+    preview_high: generalLib.high.slice(0, 36),
+    preview_negative: generalLib.negative.slice(0, 24),
+  };
+}
 
-  // 地区命中：评论 IP 属地（省级）或正文/视频标题含省名/同省主要城市名，+10（只加一次）
-  const region = String(scope?.region || '').trim();
-  if (!SCOPE_REGION_IGNORE.has(region)) {
-    const ip = String(scope?.ipRegion || '').trim();
-    const tokens = [region, ...(SCOPE_REGION_CITY_ALIASES[region] || [])];
-    const ipHit = Boolean(ip) && tokens.some((t) => ip.includes(t));
-    const textHit = tokens.some((t) => text.includes(t) || extra.includes(t));
-    if (ipHit || textHit) {
-      score += 10;
-      matched.push('地区匹配');
-    }
-  }
+/** 保存用户意向规则配置（UPSERT 只更新意向相关 3 个字段，绝不触碰 test_mode / ai_intent_enabled） */
+export async function saveGrowthIntentRuleConfig(userId: number, input: { auto_dm_min_level?: string; custom_high_examples?: string[]; custom_negative_examples?: string[] }) {
+  const cur = await getGrowthIntentRuleConfig(userId);
+  const minLevel = input.auto_dm_min_level !== undefined ? (input.auto_dm_min_level === 'B' ? 'B' : 'A') : cur.auto_dm_min_level;
+  const cleanList = (arr: any, old: string[]) => {
+    if (!Array.isArray(arr)) return old;
+    return Array.from(new Set(arr.map((x: any) => String(x || '').trim()).filter((s) => s.length >= 2 && s.length <= 80))).slice(0, 80);
+  };
+  const high = cleanList(input.custom_high_examples, cur.custom_high_examples);
+  const neg = cleanList(input.custom_negative_examples, cur.custom_negative_examples);
+  await query(
+    `INSERT INTO growth_user_setting (user_id, auto_dm_min_level, custom_high_examples, custom_negative_examples, updated_at)
+     VALUES ($1, $2, $3::jsonb, $4::jsonb, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       auto_dm_min_level = EXCLUDED.auto_dm_min_level,
+       custom_high_examples = EXCLUDED.custom_high_examples,
+       custom_negative_examples = EXCLUDED.custom_negative_examples,
+       updated_at = NOW()`,
+    [userId, minLevel, JSON.stringify(high), JSON.stringify(neg)],
+  );
+  return getGrowthIntentRuleConfig(userId);
+}
 
-  // 具体行业命中：非「其他/不限/通用」的行业词出现在评论或上下文，+10（只加一次）
-  const industry = String(scope?.industry || '').trim();
-  if (!SCOPE_INDUSTRY_IGNORE.has(industry) && (text.includes(industry) || extra.includes(industry))) {
-    score += 10;
-    matched.push('行业匹配');
-  }
+/** 本地语义规则试算（零 LLM 消耗，用于界面验证陈述句/夸赞/问价近义是否分得准） */
+export async function testGrowthIntentRules(userId: number, input: { samples?: string[]; industry?: string; needs?: string }) {
+  const cfg = await getGrowthIntentRuleConfig(userId);
+  const list = (Array.isArray(input.samples) ? input.samples : []).map((s) => String(s || '').trim()).filter(Boolean).slice(0, 40);
+  const results = list.map((text) => {
+    const s = scoreGrowthComment(text, { industry: input.industry || '', needs: input.needs || '' }, { customHigh: cfg.custom_high_examples, customNegative: cfg.custom_negative_examples });
+    return { content: text, level: s.level, score: s.score, summary: s.summary };
+  });
+  return { results, auto_dm_min_level: cfg.auto_dm_min_level };
+}
 
-  score = Math.min(100, score);
-  const level: 'A' | 'B' | 'C' = score >= 60 ? 'A' : score >= 30 ? 'B' : 'C';
-  const summary = matched.length
-    ? `命中 ${matched.join(' / ')}${hitNeeds.length ? `（需求词：${hitNeeds.slice(0, 3).join('、')}）` : ''}；${level === 'A' ? '高意向，建议优先触达' : level === 'B' ? '有明确需求，可先建立信任' : '意向较弱，可低频养客'}`
-    : '未命中明确需求词，建议人工复核';
-  const opening = matched.length
-    ? INTENT_RULES.some((r) => r.tag === matched[0])
-      ? `看到你在评论区问「${matched[0]}」，我们工厂直供、支持实地验厂。方便说下使用场景和大概人数吗？我先给你算个方案。`
-      : '看到你在评论区的留言，感觉正好符合你的需求，方便说下具体情况吗？我先给你介绍下方案。'
-    : '看到你在评论区留言，我们这边有相关的产品资料和案例，需要的话我发你参考。';
-  return { score, level, matched, summary, opening };
+async function getUserIntentCustom(userId: number): Promise<IntentCustomExamples & { minLevel: 'A' | 'B' }> {
+  try {
+    const r = await query(`SELECT auto_dm_min_level, custom_high_examples, custom_negative_examples FROM growth_user_setting WHERE user_id = $1`, [userId]);
+    const row = r.rows[0] || {};
+    return {
+      customHigh: Array.isArray(row.custom_high_examples) ? row.custom_high_examples : [],
+      customNegative: Array.isArray(row.custom_negative_examples) ? row.custom_negative_examples : [],
+      minLevel: row.auto_dm_min_level === 'B' ? 'B' : 'A',
+    };
+  } catch {
+    return { customHigh: [], customNegative: [], minLevel: 'A' };
+  }
 }
 
 function makeCommentKey(input: GrowthCommentInput): string {
@@ -2629,10 +2683,12 @@ async function maybeAutoQueueDm(
   scored: GrowthCommentScore,
   agentIntro: string,
   customOpening?: string,
+  minLevel: 'A' | 'B' = 'A',
 ): Promise<void> {
   if (task.auto_dm === false) return;
   if (!task.account_id) return;
-  if (comment.intent_level !== 'A' && comment.intent_level !== 'B') return;
+  // 配额保护：默认只自动私信 A 级最高意向，B 级不抢稀缺私信名额（可由用户设置 minLevel='B' 放开）
+  if (comment.intent_level !== 'A' && !(minLevel === 'B' && comment.intent_level === 'B')) return;
   if (!comment.author_profile_url) return;
   if (comment.status && comment.status !== 'new') return;
 
@@ -2724,6 +2780,12 @@ export async function completeCommentTask(
     aiIntentEnabled = Boolean(testRes.rows[0]?.ai_intent_enabled);
     const runIsTest = Boolean(task.is_test) || Boolean(testRes.rows[0]?.test_mode);
     task.is_test = runIsTest;
+    const settingRow = testRes.rows[0] || {};
+    const autoMinLevel: 'A' | 'B' = settingRow.auto_dm_min_level === 'B' ? 'B' : 'A';
+    const intentCustom: IntentCustomExamples = {
+      customHigh: Array.isArray(settingRow.custom_high_examples) ? settingRow.custom_high_examples : [],
+      customNegative: Array.isArray(settingRow.custom_negative_examples) ? settingRow.custom_negative_examples : [],
+    };
 
     // v3.0 领取制：优先按 claim_id 定位执行记录；兼容旧协议时取最近 running 的领取
     let claim: any = null;
@@ -2799,7 +2861,7 @@ export async function completeCommentTask(
           needs: task.needs,
           ipRegion: item.region,
           extraContext: String(item.video_title || ''),
-        });
+        }, intentCustom);
         if (scored.score < minScore) continue;
         const contact = extractContactInfo(content);
         const result = await client.query(
@@ -2870,9 +2932,11 @@ export async function completeCommentTask(
         }
 
         touchedCommentIds.push(Number(row.id));
-        // 采集即私信：A/B 级 + 任务开启自动私信 + 有账号归属时，先按规则分入队（保证业务流不被 AI 延迟或欠费阻断）
-        // 若开启 AI 精判，后台异步精判完成后会二次修正分数/话术，并优化或取消对应的待审批草稿
-        await maybeAutoQueueDm(client, userId, task, row, scored, agentIntro);
+        // 配额优先策略：开启 AI 精判时先不入队，等 AI 精判出 A 级后再统一分配配额（杜绝规则虚高分抢占位置）；
+        // 未开启 AI 时直接按本地行业语义评分入队（默认仅 A 级最高意向，B 级留作人工备选）。
+        if (!aiIntentEnabled) {
+          await maybeAutoQueueDm(client, userId, task, row, scored, agentIntro, undefined, autoMinLevel);
+        }
       }
     }
 
@@ -3054,13 +3118,57 @@ async function drainGrowthAiRefinement(userId: number) {
       const msg = String(err?.message || err || 'AI 调用失败');
       console.warn(`[GrowthAI] user=${userId} 本批精判失败（保留规则评分结果）: ${msg}`);
       await recordGrowthAiError(userId, msg);
-      // 模型报错（如 402 欠费 / 401 鉴权）时清空当前剩余队列，避免反复重试打爆欠费接口；用户修好 KEY 后可手动补跑
+      // 模型报错/欠费时回退：本批入库时已用本地「行业例句+近义+语气」语义引擎打分，
+      // 立即按本地语义分给 A 级最高意向补入队，确保配额不空转、业务不断流
+      await fallbackAutoQueueByLocalSemantic(userId, batchIds).catch((e: any) => {
+        console.warn('[GrowthAI] 本地语义兜底入队异常:', e?.message || e);
+      });
       if (/402|401|403|quota|balance|insufficient|欠费|余额|auth/i.test(msg)) {
+        // 模型欠费/鉴权失效时，对当前队列里剩余积压的评论也用本地语义结果做一次配额分配，再清空 LLM 队列防重试风暴
+        const remain = aiRefineQueues.get(userId) || [];
+        if (remain.length) {
+          await fallbackAutoQueueByLocalSemantic(userId, remain).catch(() => {});
+        }
         aiRefineQueues.set(userId, []);
         break;
       }
     }
     await new Promise((r) => setTimeout(r, 600));
+  }
+}
+
+/** AI 不可用时的兜底：按入库时已算好的本地语义分，给 A 级（或用户设置的 A+B）按分数从高到低自动入队 */
+async function fallbackAutoQueueByLocalSemantic(userId: number, commentIds: number[]) {
+  if (!commentIds.length) return;
+  const cfg = await getUserIntentCustom(userId);
+  const rows = (await query(
+    `SELECT c.id, c.content, c.author_name, c.author_profile_url, c.status, c.intent_score, c.intent_level, c.matched_keywords, c.demand_summary,
+            COALESCE(c.account_id, t.account_id) AS eff_account_id, c.is_test, t.auto_dm, t.require_confirm, t.agent_id
+     FROM growth_comment c
+     LEFT JOIN growth_comment_task t ON t.id = c.task_id
+     WHERE c.user_id = $1 AND c.id = ANY($2::bigint[]) AND c.status = 'new'
+     ORDER BY c.intent_score DESC, c.id ASC`,
+    [userId, commentIds],
+  )).rows;
+  for (const row of rows) {
+    const client = await pool.connect();
+    try {
+      const agentIntro = row.eff_account_id
+        ? (await query(`SELECT ga.intro FROM growth_agent ga JOIN platform_auth pa ON pa.growth_agent_id = ga.id WHERE pa.id = $1`, [row.eff_account_id])).rows[0]?.intro || ''
+        : '';
+      await maybeAutoQueueDm(
+        client,
+        userId,
+        { auto_dm: row.auto_dm, account_id: row.eff_account_id, is_test: row.is_test, require_confirm: row.require_confirm, agent_id: row.agent_id },
+        row,
+        { score: row.intent_score, level: row.intent_level, matched: row.matched_keywords || [], summary: row.demand_summary || '', opening: '' },
+        agentIntro,
+        undefined,
+        cfg.minLevel,
+      );
+    } finally {
+      client.release();
+    }
   }
 }
 
@@ -3100,19 +3208,30 @@ async function runGrowthAiRefinementBatch(userId: number, commentIds: number[]) 
     knowledgeDigest = '';
   }
 
+  const libExamples = resolveIntentLibrary({
+    industry: ctxRow.scope_industry || '',
+    needs: ctxRow.needs || '',
+    customHigh: await getUserIntentCustom(userId).then((c) => c.customHigh),
+    customNegative: await getUserIntentCustom(userId).then((c) => c.customNegative),
+  });
+
   const systemPrompt = [
-    '你是抖音获客线索意向分析与私信话术专家。请结合商家的行业、地区、目标需求与业务背景，逐条判断评论者的真实意向等级并生成首条私信开场白。',
-    '评级标准：',
-    '- A（score 75-100）：明确询价（多少钱/怎么收费/报价）、明确购买意向（怎么买/怎么合作/求带/要资料要联系方式）、强需求匹配。',
-    '- B（score 45-74）：真实咨询产品/服务功能、效果、适用场景、本地能否做等潜在需求问题，有兴趣但尚未明确询价。',
-    '- C（score 0-44）：纯表情/点赞夸赞/闲聊玩梗/同行广告或推销/与目标需求无关/薅羊毛非目标客户。',
+    '你是抖音获客线索「精准意向等级判别」与私信话术专家。请理解整句话的【语气、句式与真实意图】，严禁只看是否出现「价格/团购/套餐」等关键词就判高意向！',
+    '【A 级（score 80-100）最高意向——必须是明确的行动、交易或业务合作咨询】：',
+    '标准正例：「怎么合作？」「怎么卖？」「我想买。」「想咨询一下xx怎么做。」「xx能做吗？」「多少钱」「怎么收费」「怎么加盟」「求链接」。',
+    '近义表达（含口语变体）：如「咋卖的」「啥价」「接不接单」「能做xx吗」「能便宜点吗」「我要一套」等，同样属于 A 级，根据明确程度给 80~100 分（直接说想买/怎么合作给 92~100，一般问价/问做不做给 84~92）。',
+    '【B 级（score 45-74）了解期兴趣——有兴趣但还没想买/合作】：问效果好不好、质量耐用吗、原理是什么、耗电大吗、地址在哪、几点开门、什么型号尺寸等。注意：B 级默认不会自动发私信，严禁把纯问价或纯买货误判为 B。',
+    '【C 级（score 0-44）非直接意向——重点防误判】：',
+    '1. 价格吐槽/性价比评价陈述句：「这个价格也太贵了吧」「价格挺实惠」「性价比真高」「这么贵谁买啊」——虽然出现价格词，但语义是感叹/吐槽，绝对判 C（0-30分）！',
+    '2. 已购体验陈述：「我之前买过挺好的」「用过了感觉不错」「已经买过了」——陈述过去经历而非现在询价，判 C。',
+    '3. 纯夸赞/闲聊玩梗/表情：「看着真不错」「支持主播」「哈哈哈」「牛」——没有具体购买或业务问题的判 C。',
+    '4. 同行广告/自我推销：「厂家直销需要货源找我」——推销者而非买家，判 C。',
     '开场白（opening）撰写规则：',
-    '1. 仅当 level 为 A 或 B 时给出 opening（C 级填空字符串）。',
+    '1. 仅当 level 为 A 时给出 opening（B 和 C 级填空字符串 ""）。',
     '2. 40~80 字，像真人业务员刷到评论后顺手发的第一句话，口语化、有温度、不油腻。',
-    '3. 必须自然呼应对方评论里的具体内容或痛点（例如对方问价格/问地区/问效果，就先接这句话），再一句话说明能帮什么，最后给一个低门槛的小问题或资料钩子（如「您主要是做家用还是门店用？」）。',
-    '4. 绝对不要出现手机号、微信号、「加微」「VX」「V信」、http/www 链接、绝对化广告词（最好、第一、国家级）。',
-    '5. 可参考业务员人设的语气与专业身份，但严禁把整段 intro 自我介绍机械复制进去。',
-    '只输出纯 JSON 数组（不要 markdown 代码块、不要任何解释文字）：[{"id":评论id数字,"score":85,"level":"A","summary":"20字以内真实需求概括","opening":"..."}]',
+    '3. 必须自然呼应对方评论里的具体内容或痛点，再一句话说明能帮什么，最后给一个低门槛的小问题（如「您大概需要多少量？」）。',
+    '4. 绝对不要出现手机号、微信号、「加微」「VX」「V信」、http/www 链接、绝对化广告词。可参考业务员人设语气但严禁整段照抄 intro。',
+    '只输出纯 JSON 数组（不要 markdown 代码块、不要任何解释文字）：[{"id":评论id数字,"score":92,"level":"A","summary":"20字以内真实语义概括","opening":"..."}]',
   ].join('\n');
 
   const userPrompt = [
@@ -3123,6 +3242,8 @@ async function runGrowthAiRefinementBatch(userId: number, commentIds: number[]) 
     agent
       ? `【负责业务员人设】姓名:${agent.name || ''}；角色:${agent.role || ''}；风格:${JSON.stringify(agent.style || '')}；介绍参考:${String(agent.intro || '').slice(0, 200)}；禁忌:${String(agent.limits || '').slice(0, 120)}`
       : '',
+    `【本行业高意向参考例句库（few-shot 语义锚点）】${libExamples.high.slice(0, 28).join(' / ')}`,
+    `【本行业非意向反例参考库（含价格词但非询价的典型句）】${libExamples.negative.slice(0, 16).join(' / ')}`,
     '【待精判评论列表】',
     JSON.stringify(rows.map((r) => ({
       id: Number(r.id),
@@ -3153,19 +3274,27 @@ async function runGrowthAiRefinementBatch(userId: number, commentIds: number[]) 
     if (id > 0) byId.set(id, it);
   }
 
+  // 先整理成统一结构，再按分数从高到低处理入队，确保同批内最高意向先占用配额
+  const evaluated: Array<{ row: any; level: 'A' | 'B' | 'C'; score: number; summary: string; opening: string }> = [];
   for (const row of rows) {
     const it = byId.get(Number(row.id));
-    if (!it) continue; // 模型漏评的保留规则分，下批不强行重复扣费
-    let level: 'A' | 'B' | 'C' = it.level === 'A' ? 'A' : it.level === 'B' ? 'B' : it.level === 'C' ? 'C' : Number(it.score) >= 75 ? 'A' : Number(it.score) >= 45 ? 'B' : 'C';
+    if (!it) continue;
+    const level: 'A' | 'B' | 'C' = it.level === 'A' ? 'A' : it.level === 'B' ? 'B' : it.level === 'C' ? 'C' : Number(it.score) >= 80 ? 'A' : Number(it.score) >= 45 ? 'B' : 'C';
     let score = Math.max(0, Math.min(100, Math.round(Number(it.score) || 0)));
-    if (level === 'A') score = Math.max(75, score);
+    if (level === 'A') score = Math.max(80, score);
     if (level === 'B') score = Math.max(45, Math.min(74, score));
     if (level === 'C') score = Math.min(44, score);
-
     const summary = String(it.summary || '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'AI 语义精判';
     let opening = String(it.opening || '').replace(/^["'「]+|["'」]+$/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    if (opening && checkFirstDmCompliance(opening).risky) opening = ''; // AI 开场白本身若含联系方式/外链则弃用，走合规安全话术
-    if (level === 'C') opening = '';
+    if (opening && checkFirstDmCompliance(opening).risky) opening = '';
+    if (level !== 'A') opening = ''; // 非最高意向不自动生成私信话术
+    evaluated.push({ row, level, score, summary, opening });
+  }
+  evaluated.sort((a, b) => b.score - a.score);
+
+  for (const ev of evaluated) {
+    const { row, level, score, summary } = ev;
+    const opening = ev.opening;
 
     const oldMatched: string[] = Array.isArray(row.matched_keywords) ? row.matched_keywords : [];
     const matched = Array.from(new Set([...oldMatched.filter((m) => m !== 'AI精判'), 'AI精判'])).slice(0, 12);
@@ -3231,6 +3360,7 @@ async function runGrowthAiRefinementBatch(userId: number, commentIds: number[]) 
               { score, level, matched, summary, opening: contentToUse },
               agentIntroRow?.intro || '',
               opening || undefined,
+              'A',
             );
           } finally {
             client.release();
@@ -3492,6 +3622,7 @@ export async function dequeueDmTask(userId: number, machineId = '') {
        LEFT JOIN growth_action_usage u ON u.user_id = d.user_id AND u.account_id = d.account_id
          AND u.action = 'dm_send' AND u.usage_date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date
        LEFT JOIN growth_account_guard g ON g.account_id = d.account_id
+       LEFT JOIN growth_comment gc ON gc.id = d.comment_id
        WHERE d.status = 'approved' AND d.is_test IS NOT TRUE AND d.user_id = $1
          AND d.account_id IS NOT NULL
          AND a.platform_type = 'growth'
@@ -3518,7 +3649,8 @@ export async function dequeueDmTask(userId: number, machineId = '') {
            AND (d.agent_id = $3 OR d.agent_id IS NULL)
          ))
          AND ($2 = '' OR a.lease_device_id IS NULL OR a.lease_device_id = $2 OR a.lease_expires_at < NOW())
-       ORDER BY d.created_at ASC
+       ORDER BY CASE WHEN d.source = 'reply' THEN 0 WHEN COALESCE(gc.intent_level, 'A') = 'A' THEN 1 ELSE 2 END,
+                COALESCE(gc.intent_score, 85) DESC, d.created_at ASC
        LIMIT 1
        FOR UPDATE OF d SKIP LOCKED`,
       [userId, machineId, deviceAgentId],

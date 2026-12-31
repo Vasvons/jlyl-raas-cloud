@@ -4691,6 +4691,11 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS ai_scored BOOLEAN NOT NULL DEFAULT FALSE`);
     await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS ai_scored_at TIMESTAMP`);
 
+    // v2.18.0：行业意向例句库自定义补充与自动私信配额最低等级（默认只自动发 A 级最高意向）
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS auto_dm_min_level VARCHAR(2) NOT NULL DEFAULT 'A'`);
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS custom_high_examples JSONB`);
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS custom_negative_examples JSONB`);
+
     console.log('[Migrate] 数据库迁移完成');
   } finally {
     client.release();

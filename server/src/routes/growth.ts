@@ -12,6 +12,9 @@ import {
   getGrowthTestMode,
   setGrowthTestMode,
   requestGrowthAiRefineNow,
+  getGrowthIntentRuleConfig,
+  saveGrowthIntentRuleConfig,
+  testGrowthIntentRules,
   clearGrowthTestData,
   createGrowthAccount,
   updateGrowthAccount,
@@ -265,6 +268,30 @@ router.put('/test-mode', async (req, res) => {
     const { test_mode, test_max_comments, ai_intent_enabled } = req.body || {};
     const data = await setGrowthTestMode(getUserId(req), { test_mode, test_max_comments, ai_intent_enabled });
     res.json({ code: 200, data });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/intent-rules', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await getGrowthIntentRuleConfig(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.put('/intent-rules', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await saveGrowthIntentRuleConfig(getUserId(req), req.body || {}) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/intent-rules/test', async (req, res) => {
+  try {
+    res.json({ code: 200, data: await testGrowthIntentRules(getUserId(req), req.body || {}) });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
