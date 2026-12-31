@@ -26,6 +26,7 @@ import {
   listDmTasks,
   approveDmTask,
   cancelDmTask,
+  retryDmTask,
   dequeueDmTask,
   completeDmTask,
   getDmStats,
@@ -727,7 +728,11 @@ router.get('/comment-node-stats', async (req, res) => {
   try {
     res.json({
       code: 200,
-      data: await getCommentNodeStats(getUserId(req), String(req.query.machine_id || '')),
+      data: await getCommentNodeStats(
+        getUserId(req),
+        String(req.query.machine_id || ''),
+        req.query.scope === 'all' ? 'all' : 'local',
+      ),
     });
   } catch (err: any) {
     fail(res, err.message, 500);
@@ -796,7 +801,11 @@ router.get('/dm-stats', async (req, res) => {
 
 router.post('/dm-tasks/:id/approve', async (req, res) => {
   try {
-    const result = await approveDmTask(getUserId(req), Number(req.params.id));
+    const result = await approveDmTask(
+      getUserId(req),
+      Number(req.params.id),
+      typeof req.body?.content === 'string' ? req.body.content : undefined,
+    );
     if ('error' in result) return fail(res, String(result.error || '确认失败'));
     res.json({ code: 200, data: result.task });
   } catch (err: any) {
@@ -809,6 +818,16 @@ router.post('/dm-tasks/:id/cancel', async (req, res) => {
     const task = await cancelDmTask(getUserId(req), Number(req.params.id));
     if (!task) return fail(res, '任务不存在或当前状态不可取消');
     res.json({ code: 200, data: task });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/dm-tasks/:id/retry', async (req, res) => {
+  try {
+    const result = await retryDmTask(getUserId(req), Number(req.params.id));
+    if ('error' in result) return fail(res, String(result.error || '重试失败'));
+    res.json({ code: 200, data: result.task });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
@@ -1376,7 +1395,7 @@ router.post('/worker/watch/:accountId/inbound', async (req, res) => {
       decisions.push({ leadId: lead.id, mode: decision.mode, reason: decision.reason });
       if (decision.mode === 'reply') {
         const created = await createLeadReplyTask(userId, lead.id, decision.reply);
-        if ('task' in created) autoReplied += 1;
+        if ('task' in created && created.task.status === 'approved') autoReplied += 1;
       } else {
         await updateGrowthLead(userId, lead.id, { stage: 'human' });
       }

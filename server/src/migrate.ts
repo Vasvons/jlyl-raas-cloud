@@ -4663,6 +4663,27 @@ export async function migrate() {
 
     console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment_claim / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure / comprehensive / content_task / publish_task）');
 
+    // v2.17.41：存量评论 account_id 归属回填（仅补 NULL，按该任务最近有效领取账号或模板账号，幂等可重复执行）
+    await client.query(`
+      UPDATE growth_comment c
+      SET account_id = sub.acc_id
+      FROM (
+        SELECT c2.id AS cid,
+               COALESCE(
+                 (
+                   SELECT cc.account_id FROM growth_comment_claim cc
+                   WHERE cc.task_id = c2.task_id AND cc.status <> 'cancelled'
+                   ORDER BY cc.last_run_at DESC NULLS LAST, cc.id DESC LIMIT 1
+                 ),
+                 t.account_id
+               ) AS acc_id
+        FROM growth_comment c2
+        LEFT JOIN growth_comment_task t ON t.id = c2.task_id
+        WHERE c2.account_id IS NULL
+      ) sub
+      WHERE c.id = sub.cid AND sub.acc_id IS NOT NULL
+    `).catch((e: any) => console.warn('[Migrate] 评论 account_id 归属回填跳过（可忽略）:', e.message));
+
     console.log('[Migrate] 数据库迁移完成');
   } finally {
     client.release();

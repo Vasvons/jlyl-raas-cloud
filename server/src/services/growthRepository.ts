@@ -1522,7 +1522,8 @@ export async function deletePoolCommentTask(userId: number, taskId: number) {
 }
 
 /** v3.0 评论截流节点统计：只看本机设备上的业务员与账号，全部来自真实数据 */
-export async function getCommentNodeStats(userId: number, machineId: string) {
+export async function getCommentNodeStats(userId: number, machineId: string, scope: 'local' | 'all' = 'local') {
+  const includeAll = scope === 'all';
   const emptyTotals = {
     agents: 0,
     accounts: 0,
@@ -1536,7 +1537,7 @@ export async function getCommentNodeStats(userId: number, machineId: string) {
     active_claims: 0,
     watch_running: 0,
   };
-  if (!machineId) {
+  if (!machineId && !includeAll) {
     return { agents: [], totals: emptyTotals, pool_count: 0 };
   }
 
@@ -1545,18 +1546,18 @@ export async function getCommentNodeStats(userId: number, machineId: string) {
       `SELECT a.id, a.name, a.role, a.status,
               d.machine_id, d.device_name, d.last_heartbeat_at, d.status AS device_status
        FROM growth_agent a
-       JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
-       WHERE a.user_id = $1 AND d.machine_id = $2
+       LEFT JOIN growth_device d ON d.agent_id = a.id AND d.user_id = a.user_id
+       WHERE a.user_id = $1 AND ($3::boolean OR d.machine_id = $2)
        ORDER BY a.created_at ASC`,
-      [userId, machineId],
+      [userId, machineId || '', includeAll],
     ),
     query(
       `SELECT pa.id, pa.account_name, pa.avatar_url, pa.health_status, pa.growth_agent_id AS agent_id
        FROM platform_auth pa
        WHERE pa.user_id = $1::text AND pa.platform_type = 'growth' AND pa.platform = 'dy'
-         AND pa.growth_agent_id IS NOT NULL AND pa.run_device_id = $2
+         AND pa.growth_agent_id IS NOT NULL AND ($3::boolean OR pa.run_device_id = $2)
        ORDER BY pa.created_at ASC`,
-      [String(userId), machineId],
+      [String(userId), machineId || '', includeAll],
     ),
     query(
       `SELECT c.account_id,
@@ -1566,9 +1567,9 @@ export async function getCommentNodeStats(userId: number, machineId: string) {
               COUNT(*) FILTER (WHERE c.intent_level = 'C')::int AS c_count
        FROM growth_comment c
        JOIN platform_auth pa ON pa.id = c.account_id
-       WHERE c.user_id = $1 AND pa.run_device_id = $2
+       WHERE c.user_id = $1 AND ($3::boolean OR pa.run_device_id = $2)
        GROUP BY c.account_id`,
-      [userId, machineId],
+      [userId, machineId || '', includeAll],
     ),
     query(
       `SELECT l.account_id,
@@ -1576,25 +1577,25 @@ export async function getCommentNodeStats(userId: number, machineId: string) {
               COUNT(*) FILTER (WHERE l.last_inbound_at IS NOT NULL)::int AS replied_count
        FROM growth_lead l
        JOIN platform_auth pa ON pa.id = l.account_id
-       WHERE l.user_id = $1 AND pa.run_device_id = $2
+       WHERE l.user_id = $1 AND ($3::boolean OR pa.run_device_id = $2)
          AND (l.source_type = 'comment' OR l.comment_id IS NOT NULL)
        GROUP BY l.account_id`,
-      [userId, machineId],
+      [userId, machineId || '', includeAll],
     ),
     query(
       `SELECT cc.*, t.name AS task_name
        FROM growth_comment_claim cc
        JOIN growth_comment_task t ON t.id = cc.task_id
        JOIN platform_auth pa ON pa.id = cc.account_id
-       WHERE cc.user_id = $1 AND pa.run_device_id = $2 AND cc.status <> 'cancelled'
+       WHERE cc.user_id = $1 AND ($3::boolean OR pa.run_device_id = $2) AND cc.status <> 'cancelled'
        ORDER BY cc.updated_at DESC`,
-      [userId, machineId],
+      [userId, machineId || '', includeAll],
     ),
     query(
       `SELECT w.* FROM growth_watch_state w
        JOIN platform_auth pa ON pa.id = w.account_id
-       WHERE w.user_id = $1 AND pa.run_device_id = $2`,
-      [userId, machineId],
+       WHERE w.user_id = $1 AND ($3::boolean OR pa.run_device_id = $2)`,
+      [userId, machineId || '', includeAll],
     ),
     query(
       `SELECT COUNT(*)::int AS count FROM growth_comment_task WHERE user_id = $1 AND status = 'pool'`,
@@ -1663,13 +1664,15 @@ export async function getCommentNodeStats(userId: number, machineId: string) {
       name: a.name,
       role: a.role,
       status: a.status,
-      device: {
-        machine_id: a.machine_id,
-        device_name: a.device_name,
-        status: a.device_status,
-        last_heartbeat_at: a.last_heartbeat_at,
-        online: Boolean(last && now - last < DEVICE_ONLINE_MS),
-      },
+      device: a.machine_id
+        ? {
+            machine_id: a.machine_id,
+            device_name: a.device_name,
+            status: a.device_status,
+            last_heartbeat_at: a.last_heartbeat_at,
+            online: Boolean(last && now - last < DEVICE_ONLINE_MS),
+          }
+        : null,
       accounts,
       comment_count: sum('comment_count'),
       a_count: sum('a_count'),
@@ -1698,7 +1701,7 @@ export async function getCommentNodeStats(userId: number, machineId: string) {
         ? Math.round((sumAgents('replied_count') / sumAgents('lead_count')) * 1000) / 10
         : 0,
     active_claims: claimRows.rows.filter((r: any) => ['claimed', 'running'].includes(r.status)).length,
-    watch_running: watchRows.rows.filter((r: any) => r.enabled !== false && r.status === 'running').length,
+    watch_running: watchRows.rows.filter((r: any) => r.enabled !== false).length,
   };
   return { agents, totals, pool_count: Number(poolRes.rows[0]?.count || 0) };
 }
@@ -2592,21 +2595,25 @@ async function maybeAutoQueueDm(
   if (!comment.author_profile_url) return;
   if (comment.status && comment.status !== 'new') return;
 
+  // 同评论去重：测试与正式任务隔离（测试草稿不阻塞正式触达）
   const existedSameComment = await client.query(
     `SELECT 1 FROM growth_dm_task
      WHERE user_id = $1 AND comment_id = $2
        AND status IN ('pending_approval','approved','sending','sent')
+       AND COALESCE(is_test, FALSE) = $3
      LIMIT 1`,
-    [userId, comment.id],
+    [userId, comment.id, Boolean(task.is_test)],
   );
   if (existedSameComment.rows[0]) return;
 
+  // 同人防骚扰去重：只看「已批准待发 / 发送中 / 近 7 天已发送」，不再因一条未批准草稿永久锁死客户
   const existedSameUser = await client.query(
     `SELECT 1 FROM growth_dm_task
      WHERE user_id = $1 AND lead_profile_url = $2
-       AND status IN ('pending_approval','approved','sending','sent')
+       AND (status IN ('approved', 'sending') OR (status = 'sent' AND sent_at > NOW() - INTERVAL '7 days'))
+       AND COALESCE(is_test, FALSE) = $3
      LIMIT 1`,
-    [userId, comment.author_profile_url],
+    [userId, comment.author_profile_url, Boolean(task.is_test)],
   );
   if (existedSameUser.rows[0]) return;
 
@@ -2691,6 +2698,19 @@ export async function completeCommentTask(
       // 用实际领取账号覆盖模板上的空账号，保证评论归属、自动私信、业务员介绍正确
       task.account_id = claim.account_id;
       task.agent_id = claim.agent_id;
+    }
+    if (!task.account_id) {
+      // 兜底：历史池任务回写未命中 running 领取时，取该任务最近一次有效领取账号，避免评论 account_id 落 NULL
+      const lastClaimRes = await client.query(
+        `SELECT account_id, agent_id FROM growth_comment_claim
+         WHERE task_id = $1 AND user_id = $2 AND status <> 'cancelled'
+         ORDER BY last_run_at DESC NULLS LAST, id DESC LIMIT 1`,
+        [taskId, userId],
+      );
+      if (lastClaimRes.rows[0]?.account_id) {
+        task.account_id = lastClaimRes.rows[0].account_id;
+        task.agent_id = task.agent_id || lastClaimRes.rows[0].agent_id;
+      }
     }
 
     // 账号归属业务员时，自动私信开场白使用该业务员的自我介绍
@@ -2911,8 +2931,9 @@ export async function createDmTask(
   const existing = await query(
     `SELECT * FROM growth_dm_task
      WHERE user_id = $1 AND comment_id = $2 AND status IN ('pending_approval','approved','sending','sent')
+       AND COALESCE(is_test, FALSE) = $3
      ORDER BY created_at DESC LIMIT 1`,
-    [userId, commentId],
+    [userId, commentId, isTest],
   );
   if (existing.rows[0]) return { task: existing.rows[0], existed: true };
 
@@ -2933,21 +2954,57 @@ export async function createDmTask(
   return { task: result.rows[0], existed: false };
 }
 
+/** 评论若没有其他进行中私信任务，取消/失败后从「已入队」退回「可触达」 */
+async function releaseCommentQueuedStatus(userId: number, commentId?: number | null) {
+  if (!commentId) return;
+  await query(
+    `UPDATE growth_comment c SET status = 'new'
+     WHERE c.id = $1 AND c.user_id = $2 AND c.status = 'queued'
+       AND NOT EXISTS (
+         SELECT 1 FROM growth_dm_task d
+         WHERE d.comment_id = c.id AND d.status IN ('pending_approval', 'approved', 'sending')
+       )`,
+    [commentId, userId],
+  );
+}
+
+/** 超过 24 小时未处理的正式待确认草稿自动过期取消，防止僵尸草稿永久卡死队列与客户 */
+async function expireStalePendingDmTasks(userId: number) {
+  const expired = await query(
+    `UPDATE growth_dm_task SET status = 'cancelled',
+        error_msg = COALESCE(error_msg, '待确认超过 24 小时未处理，已自动取消'), updated_at = NOW()
+     WHERE user_id = $1 AND status = 'pending_approval' AND is_test IS NOT TRUE
+       AND created_at < NOW() - INTERVAL '24 hours'
+     RETURNING id, comment_id, activation_task_id`,
+    [userId],
+  );
+  for (const row of expired.rows) {
+    await releaseCommentQueuedStatus(userId, row.comment_id);
+    if (row.activation_task_id) {
+      await refreshActivationTaskStatus(userId, Number(row.activation_task_id));
+    }
+  }
+}
+
 export async function listDmTasks(userId: number) {
+  await expireStalePendingDmTasks(userId);
   const result = await query(
     `SELECT d.*, c.content AS comment_content, c.intent_level, c.intent_score, pa.account_name
      FROM growth_dm_task d
      LEFT JOIN growth_comment c ON c.id = d.comment_id
      LEFT JOIN platform_auth pa ON pa.id = d.account_id
      WHERE d.user_id = $1
-     ORDER BY d.created_at DESC
+     ORDER BY CASE WHEN d.status = 'pending_approval' THEN 0
+                   WHEN d.status IN ('approved', 'sending') THEN 1
+                   ELSE 2 END,
+              d.updated_at DESC, d.id DESC
      LIMIT 200`,
     [userId],
   );
   return result.rows;
 }
 
-export async function approveDmTask(userId: number, taskId: number) {
+export async function approveDmTask(userId: number, taskId: number, content?: string) {
   const taskResult = await query(
     `SELECT * FROM growth_dm_task WHERE id = $1 AND user_id = $2`,
     [taskId, userId],
@@ -2971,10 +3028,13 @@ export async function approveDmTask(userId: number, taskId: number) {
     return { error: `该账号今日私信已达上限（${DM_DAILY_CAP} 条），请明日再试或更换账号` as const };
   }
 
+  const editedContent = String(content ?? '').trim();
   const result = await query(
-    `UPDATE growth_dm_task SET status = 'approved', updated_at = NOW(), error_msg = NULL
+    `UPDATE growth_dm_task
+     SET status = 'approved', content = CASE WHEN $3 <> '' THEN $3 ELSE content END,
+         updated_at = NOW(), error_msg = NULL
      WHERE id = $1 AND user_id = $2 RETURNING *`,
-    [taskId, userId],
+    [taskId, userId, editedContent],
   );
   return { task: result.rows[0] };
 }
@@ -2982,21 +3042,62 @@ export async function approveDmTask(userId: number, taskId: number) {
 export async function cancelDmTask(userId: number, taskId: number) {
   const result = await query(
     `UPDATE growth_dm_task SET status = 'cancelled', updated_at = NOW()
-     WHERE id = $1 AND user_id = $2 AND status = 'pending_approval'
+     WHERE id = $1 AND user_id = $2 AND status IN ('pending_approval', 'approved')
      RETURNING *`,
     [taskId, userId],
   );
   const task = result.rows[0];
+  if (task?.comment_id) await releaseCommentQueuedStatus(userId, task.comment_id);
   if (task?.activation_task_id) {
     await refreshActivationTaskStatus(userId, Number(task.activation_task_id));
   }
   return task || null;
 }
 
+/** 失败 / 已取消私信任务重新排队（仅正式模式且非测试草稿，校验日限额） */
+export async function retryDmTask(userId: number, taskId: number) {
+  if ((await getGrowthTestMode(userId)).test_mode) {
+    return { error: '测试模式已开启，不能将私信任务重新排队发送；请先关闭测试模式' as const };
+  }
+  const taskResult = await query(
+    `SELECT * FROM growth_dm_task WHERE id = $1 AND user_id = $2`,
+    [taskId, userId],
+  );
+  const task = taskResult.rows[0];
+  if (!task) return { error: '私信任务不存在' as const };
+  if (task.is_test) return { error: '测试私信草稿不可重试发送，请使用「清空测试数据」清理' as const };
+  if (!['failed', 'cancelled'].includes(task.status)) {
+    return { error: `当前状态不可重试：${task.status}` as const };
+  }
+  if (!task.account_id) return { error: '未绑定发送账号' as const };
+  const dailyLimit = await getActionDailyLimit(userId, 'dm_send');
+  const capResult = await query(
+    `SELECT COUNT(*)::int AS sent FROM growth_dm_task
+     WHERE user_id = $1 AND account_id = $2 AND status = 'sent' AND sent_at::date = CURRENT_DATE`,
+    [userId, task.account_id],
+  );
+  if ((capResult.rows[0]?.sent || 0) >= dailyLimit) {
+    return { error: `该账号今日私信已达上限（${dailyLimit} 条），请明日再试` as const };
+  }
+  const result = await query(
+    `UPDATE growth_dm_task SET status = 'approved', error_msg = NULL, updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 RETURNING *`,
+    [taskId, userId],
+  );
+  if (task.comment_id) {
+    await query(
+      `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2 AND status = 'new'`,
+      [task.comment_id, userId],
+    );
+  }
+  return { task: result.rows[0] };
+}
+
 /** 桌面端领取私信任务（含账号登录态与代理） */
 export async function dequeueDmTask(userId: number, machineId = '') {
   // 测试模式硬隔离：任何版本 Worker 都领不到私信任务
   if ((await getGrowthTestMode(userId)).test_mode) return null;
+  await expireStalePendingDmTasks(userId);
   if (machineId) await ensureGrowthDevice(userId, machineId);
   const client = await pool.connect();
   try {
@@ -3162,6 +3263,9 @@ export async function completeDmTask(
   );
   const task = result.rows[0];
   if (!task) return null;
+  if (payload.status !== 'sent' && task.comment_id) {
+    await releaseCommentQueuedStatus(userId, task.comment_id);
+  }
 
   if (payload.status === 'sent') {
     if (task.comment_id) {
@@ -3464,14 +3568,28 @@ export async function createLeadReplyTask(userId: number, leadId: number, conten
   if (!lead.account_id) return { error: '该线索未归属账号，无法回复' as const };
   if (!lead.profile_url) return { error: '缺少对方主页链接，无法发起私信' as const };
 
-  // 已有排队中的回复则复用，避免值守多轮扫描重复建任务
+  const testCfg = await getGrowthTestMode(userId);
+  // 避免同一批扫描重复建任务：只检查同一测试/正式归属的活动任务；不再拿旧草稿内容吞掉最新回复
   const existing = await query(
     `SELECT * FROM growth_dm_task
      WHERE user_id = $1 AND lead_id = $2 AND status IN ('pending_approval', 'approved', 'sending')
-     ORDER BY created_at DESC LIMIT 1`,
-    [userId, leadId],
+       AND COALESCE(is_test, FALSE) = $3
+     ORDER BY CASE WHEN status = 'sending' THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT 1`,
+    [userId, leadId, testCfg.test_mode],
   );
-  if (existing.rows[0]) return { task: existing.rows[0], existed: true };
+  if (existing.rows[0]) {
+    const cur = existing.rows[0];
+    if (cur.status === 'sending') return { task: cur, existed: true };
+    // 尚未发送的草稿/待发任务：更新为最新回复内容；正式模式下人工/AI 回复直接放行 approved，不再卡 pending_approval
+    const nextStatus = testCfg.test_mode ? 'pending_approval' : 'approved';
+    const updated = await query(
+      `UPDATE growth_dm_task
+       SET content = $2, status = $3, error_msg = NULL, updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [cur.id, text, nextStatus],
+    );
+    return { task: updated.rows[0], existed: true };
+  }
 
   const capResult = await query(
     `SELECT COUNT(*)::int AS sent FROM growth_dm_task
@@ -3483,7 +3601,6 @@ export async function createLeadReplyTask(userId: number, leadId: number, conten
     return { error: `该账号今日私信已达上限（${dailyLimit} 条）` as const };
   }
 
-  const testCfg = await getGrowthTestMode(userId);
   const replyStatus = testCfg.test_mode ? 'pending_approval' : 'approved';
   const result = await query(
     `INSERT INTO growth_dm_task
