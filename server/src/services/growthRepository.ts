@@ -427,7 +427,7 @@ export async function cleanupExpiredLeadsForUser(userId: number): Promise<{ dele
         `SELECT c.id
          FROM growth_comment c
          WHERE c.user_id = $1
-           AND c.created_at < (NOW() - ($2::int * INTERVAL '1 month'))
+           AND c.created_at < ((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - ($2::int * INTERVAL '1 month'))
            AND c.contact_phone IS NULL
            AND c.contact_wechat IS NULL
            AND NOT EXISTS (
@@ -490,43 +490,46 @@ export async function getGrowthLeadDailyStats(userId: number, month?: string) {
   // 数据库时间列存的是 UTC 时钟值（TIMESTAMP WITHOUT TIME ZONE），减 8h 得到北京时间当天边界
   const startUtc = new Date(monthStartLocal.getTime() - 8 * 3600 * 1000);
   const endUtc = new Date(nextMonthLocal.getTime() - 8 * 3600 * 1000);
-  const fmtKey = (d: Date) => d.toISOString().slice(0, 10);
+  // 注意：db.ts 只自定义了 1114(TIMESTAMP) 解析器；date(1082) 会被 pg 按容器本地时区解析成 Date，
+  // 因此这里统一用 TO_CHAR 直接返回 YYYY-MM-DD 纯字符串，时间边界传无时区 UTC 字符串，彻底避免时区二次偏移。
+  const startStr = startUtc.toISOString().slice(0, 19).replace('T', ' ');
+  const endStr = endUtc.toISOString().slice(0, 19).replace('T', ' ');
 
   const [dmRows, convRows, newLeadRows] = await Promise.all([
     query(
-      `SELECT (d.sent_at + INTERVAL '8 hours')::date AS day_key,
+      `SELECT TO_CHAR(d.sent_at + INTERVAL '8 hours', 'YYYY-MM-DD') AS day_key,
               COUNT(DISTINCT COALESCE(NULLIF(d.lead_profile_url, ''), 'dm:' || d.id::text))::int AS sent_leads,
               COUNT(DISTINCT CASE WHEN l.last_inbound_at IS NOT NULL AND l.last_inbound_at >= d.sent_at
                                   THEN COALESCE(NULLIF(d.lead_profile_url, ''), 'dm:' || d.id::text) END)::int AS replied_leads
        FROM growth_dm_task d
        LEFT JOIN growth_lead l ON l.user_id = d.user_id AND l.profile_url = d.lead_profile_url AND d.lead_profile_url <> ''
-       WHERE d.user_id = $1 AND d.status = 'sent' AND d.sent_at >= $2 AND d.sent_at < $3
+       WHERE d.user_id = $1 AND d.status = 'sent' AND d.sent_at >= $2::timestamp AND d.sent_at < $3::timestamp
        GROUP BY 1`,
-      [userId, startUtc, endUtc],
+      [userId, startStr, endStr],
     ),
     query(
-      `SELECT (COALESCE(converted_at, wecom_friend_synced_at) + INTERVAL '8 hours')::date AS day_key,
+      `SELECT TO_CHAR(COALESCE(converted_at, wecom_friend_synced_at) + INTERVAL '8 hours', 'YYYY-MM-DD') AS day_key,
               COUNT(*)::int AS conv_count
        FROM growth_lead
        WHERE user_id = $1
          AND (stage = 'converted' OR wecom_friend_status = 'passed')
          AND COALESCE(converted_at, wecom_friend_synced_at) IS NOT NULL
-         AND COALESCE(converted_at, wecom_friend_synced_at) >= $2
-         AND COALESCE(converted_at, wecom_friend_synced_at) < $3
+         AND COALESCE(converted_at, wecom_friend_synced_at) >= $2::timestamp
+         AND COALESCE(converted_at, wecom_friend_synced_at) < $3::timestamp
        GROUP BY 1`,
-      [userId, startUtc, endUtc],
+      [userId, startStr, endStr],
     ),
     query(
-      `SELECT (c.created_at + INTERVAL '8 hours')::date AS day_key,
+      `SELECT TO_CHAR(c.created_at + INTERVAL '8 hours', 'YYYY-MM-DD') AS day_key,
               COUNT(DISTINCT COALESCE(NULLIF(c.author_profile_url, ''), 'ck:' || c.comment_key))::int AS new_leads
        FROM growth_comment c
-       WHERE c.user_id = $1 AND c.created_at >= $2 AND c.created_at < $3
+       WHERE c.user_id = $1 AND c.created_at >= $2::timestamp AND c.created_at < $3::timestamp
        GROUP BY 1`,
-      [userId, startUtc, endUtc],
+      [userId, startStr, endStr],
     ),
   ]);
 
-  const toKey = (v: any): string => (v instanceof Date ? fmtKey(v) : String(v || '').slice(0, 10));
+  const toKey = (v: any): string => String(v || '').slice(0, 10);
   const dmMap = new Map<string, { sent_leads: number; replied_leads: number }>();
   for (const r of dmRows.rows) dmMap.set(toKey(r.day_key), { sent_leads: Number(r.sent_leads) || 0, replied_leads: Number(r.replied_leads) || 0 });
   const convMap = new Map<string, number>();
