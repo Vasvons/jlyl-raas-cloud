@@ -195,6 +195,29 @@ export function extractScopeNeedWords(needs: string): string[] {
   return result.slice(0, 8);
 }
 
+/** 最长词优先、字符区间不重叠匹配：避免「团购套餐」被「团购」「套餐」「团购套餐」重复计三次分 */
+function matchNonOverlappingWords(text: string, words: string[]): string[] {
+  const sorted = [...words].filter((w) => w && w.length >= 2).sort((a, b) => b.length - a.length);
+  const used = new Uint8Array(text.length);
+  const hitSet = new Set<string>();
+  for (const w of sorted) {
+    let idx = text.indexOf(w);
+    while (idx !== -1) {
+      let overlap = false;
+      for (let i = idx; i < idx + w.length; i += 1) {
+        if (used[i]) { overlap = true; break; }
+      }
+      if (!overlap) {
+        for (let i = idx; i < idx + w.length; i += 1) used[i] = 1;
+        hitSet.add(w);
+        break;
+      }
+      idx = text.indexOf(w, idx + 1);
+    }
+  }
+  return words.filter((w) => hitSet.has(w));
+}
+
 export function scoreGrowthComment(content: string, scope?: GrowthScopeContext): GrowthCommentScore {
   const text = String(content || '');
   const extra = String(scope?.extraContext || '');
@@ -209,7 +232,7 @@ export function scoreGrowthComment(content: string, scope?: GrowthScopeContext):
 
   // 需求描述命中：每个有效需求词 +15（最多计 3 个，最高 +45），标签只记一次
   const needWords = extractScopeNeedWords(scope?.needs || '');
-  const hitNeeds = needWords.filter((w) => text.includes(w));
+  const hitNeeds = matchNonOverlappingWords(text, needWords);
   if (hitNeeds.length > 0) {
     score += Math.min(hitNeeds.length, 3) * 15;
     matched.push('需求匹配');
