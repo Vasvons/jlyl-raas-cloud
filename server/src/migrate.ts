@@ -4707,6 +4707,57 @@ export async function migrate() {
       `UPDATE growth_comment SET comment_date = (comment_time::date) WHERE comment_date IS NULL AND comment_time ~ '^\\d{4}-\\d{2}-\\d{2}'`,
     ).catch(() => {});
 
+    // v2.21.0：AI 运营计划统一任务卡片 + 业务卡片库（多业务身份）+ 业务员领两种卡片
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_business_card (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        industry VARCHAR(128),
+        region VARCHAR(64),
+        target_customers TEXT,
+        products_services TEXT,
+        selling_points TEXT,
+        pain_points TEXT,
+        cases_trust TEXT,
+        keywords JSONB DEFAULT '[]'::jsonb,
+        needs TEXT,
+        pitch TEXT,
+        conversion_goal VARCHAR(32) DEFAULT 'lead_phone',
+        contact_script TEXT,
+        theme_color VARCHAR(16) DEFAULT '#4f7cff',
+        enabled BOOLEAN DEFAULT true,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, name)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_business_card_user ON growth_business_card(user_id, enabled)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_task_card_claim (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        agent_id INTEGER NOT NULL REFERENCES growth_agent(id) ON DELETE CASCADE,
+        task_id INTEGER NOT NULL REFERENCES growth_comprehensive_task(id) ON DELETE CASCADE,
+        business_card_id INTEGER REFERENCES growth_business_card(id) ON DELETE SET NULL,
+        status VARCHAR(16) DEFAULT 'active',
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(agent_id, task_id)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_task_card_claim_task ON growth_task_card_claim(task_id, status)`);
+
+    await client.query(`ALTER TABLE growth_comprehensive_task ADD COLUMN IF NOT EXISTS plan_type VARCHAR(24) NOT NULL DEFAULT 'comprehensive'`);
+    await client.query(`ALTER TABLE growth_comprehensive_task ADD COLUMN IF NOT EXISTS preset_key VARCHAR(64)`);
+    await client.query(`ALTER TABLE growth_comprehensive_task ADD COLUMN IF NOT EXISTS business_card_id INTEGER`);
+    await client.query(`ALTER TABLE growth_comprehensive_task ADD COLUMN IF NOT EXISTS category VARCHAR(64) NOT NULL DEFAULT '默认分组'`);
+    await client.query(`ALTER TABLE growth_comprehensive_task ADD COLUMN IF NOT EXISTS key_config JSONB`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comprehensive_plan_type ON growth_comprehensive_task(user_id, plan_type)`);
+    await client.query(`ALTER TABLE growth_agent ADD COLUMN IF NOT EXISTS business_card_id INTEGER`);
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS company_profile JSONB`);
+
     console.log('[Migrate] 数据库迁移完成');
   } finally {
     client.release();

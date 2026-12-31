@@ -101,6 +101,23 @@ import {
   syncGrowthContentTasks,
 } from '../services/growthComprehensive';
 import { chatCompletion } from '../services/content/aiClient';
+import {
+  listBusinessCards,
+  createBusinessCard,
+  updateBusinessCard,
+  deleteBusinessCard,
+  getBusinessCard,
+  getCompanyProfile,
+  saveCompanyProfile,
+  listPlanCards,
+  createPlanCard,
+  ensurePresetPlanCards,
+  savePlanCardQuickConfig,
+  updatePlanCardMeta,
+  claimTaskCardsForAgents,
+  cancelTaskCardClaim,
+  buildBusinessCardDigest,
+} from '../services/growthBusinessCards';
 import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
 import { decrypt } from '../utils/crypto';
 import {
@@ -296,6 +313,127 @@ router.post('/intent-rules/test', async (req, res) => {
   } catch (err: any) {
     fail(res, err.message, 500);
   }
+});
+
+/* ---------------- 业务卡片库（多业务身份）与统一任务计划卡片 ---------------- */
+
+router.get('/business-cards', async (req, res) => {
+  try { res.json({ code: 200, data: await listBusinessCards(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/business-cards', async (req, res) => {
+  try {
+    const r = await createBusinessCard(getUserId(req), req.body || {});
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r.card });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.put('/business-cards/:id', async (req, res) => {
+  try {
+    const r = await updateBusinessCard(getUserId(req), Number(req.params.id), req.body || {});
+    if (!r) return fail(res, '业务卡片不存在', 404);
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r.card });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.delete('/business-cards/:id', async (req, res) => {
+  try {
+    const ok = await deleteBusinessCard(getUserId(req), Number(req.params.id));
+    if (!ok) return fail(res, '业务卡片不存在', 404);
+    res.json({ code: 200, data: { deleted: true } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.get('/company-profile', async (req, res) => {
+  try { res.json({ code: 200, data: await getCompanyProfile(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.put('/company-profile', async (req, res) => {
+  try {
+    const data = await saveCompanyProfile(getUserId(req), req.body || {});
+    res.json({ code: 200, data });
+  } catch (e: any) {
+    fail(res, e.message, 500);
+  }
+});
+
+router.get('/plan-cards', async (req, res) => {
+  try { res.json({ code: 200, data: await listPlanCards(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/plan-cards', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const r = await createPlanCard(getUserId(req), {
+      planType: b.planType || b.plan_type,
+      name: b.name,
+      goal: b.goal,
+      category: b.category,
+      businessCardId: b.businessCardId || b.business_card_id,
+      keyConfig: b.keyConfig || b.key_config || {},
+    });
+    if ('error' in r) return fail(res, String(r.error));
+    const cards = await listPlanCards(getUserId(req));
+    res.json({ code: 200, data: { taskId: r.taskId, cards } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/plan-cards/presets', async (req, res) => {
+  try {
+    const r = await ensurePresetPlanCards(getUserId(req), Boolean(req.body?.force));
+    res.json({ code: 200, data: { ...r, cards: await listPlanCards(getUserId(req)) } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/plan-cards/quick-save', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const taskId = Number(b.taskId || b.id);
+    if (!taskId) return fail(res, '缺少任务卡片 ID');
+    const r = await savePlanCardQuickConfig(getUserId(req), taskId, {
+      name: b.name,
+      keyConfig: b.keyConfig || b.key_config || {},
+      businessCardId: b.businessCardId !== undefined ? b.businessCardId : (b.business_card_id !== undefined ? b.business_card_id : undefined),
+      category: b.category,
+    });
+    if ('error' in r) return fail(res, String(r.error), 404);
+    res.json({ code: 200, data: { ok: true, cards: await listPlanCards(getUserId(req)) } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.put('/plan-cards/:id', async (req, res) => {
+  try {
+    const r = await updatePlanCardMeta(getUserId(req), Number(req.params.id), req.body || {});
+    if (!r) return fail(res, '任务计划卡片不存在', 404);
+    res.json({ code: 200, data: { ok: true, cards: await listPlanCards(getUserId(req)) } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.get('/task-card-claims', async (req, res) => {
+  try { res.json({ code: 200, data: await listPlanCards(getUserId(req)).then((cards) => cards.flatMap((c: any) => c.claims.map((x: any) => ({ ...x, task_id: c.id, task_name: c.name })))) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/task-card-claims', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const r = await claimTaskCardsForAgents(getUserId(req), {
+      taskIds: Array.isArray(b.taskIds) ? b.taskIds : (Array.isArray(b.task_ids) ? b.task_ids : []),
+      businessCardId: Number(b.businessCardId || b.business_card_id) || 0,
+      agentIds: Array.isArray(b.agentIds) ? b.agentIds : (Array.isArray(b.agent_ids) ? b.agent_ids : []),
+    });
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: { ...r, cards: await listPlanCards(getUserId(req)) } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/task-card-claims/:id/cancel', async (req, res) => {
+  try {
+    const r = await cancelTaskCardClaim(getUserId(req), Number(req.params.id));
+    if (!r) return fail(res, '领取记录不存在', 404);
+    res.json({ code: 200, data: { ok: true, cards: await listPlanCards(getUserId(req)) } });
+  } catch (e: any) { fail(res, e.message, 500); }
 });
 
 router.post('/test-data/clear', async (req, res) => {
@@ -1355,9 +1493,9 @@ async function decideLeadReply(
   lead: any,
   recentMessages: Array<{ direction: string; content: string }>,
 ): Promise<LeadReplyDecision> {
-  const [knowledge, config] = await Promise.all([
-    getEnterpriseKnowledges(userId),
+  const [config, companyProfile] = await Promise.all([
     getDefaultModelConfig(userId),
+    getCompanyProfile(userId),
   ]);
   // 模型未配置/欠费/网络异常属于「系统侧不可用」，绝不能当成客户复杂问题把 stage 锁成 human
   if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
@@ -1369,6 +1507,16 @@ async function decideLeadReply(
 
   // 账号归属业务员时，回复必须符合该业务员的人设与话术风格
   const agent = lead.account_id ? await getGrowthAgentForAccount(userId, lead.account_id) : null;
+  // 精准业务身份：优先只读该业务员绑定的「业务卡片」知识，杜绝多业务混拼串台；bind_knowledge 开关现在也真实生效
+  let bizCard: any = null;
+  if (agent?.business_card_id) {
+    try { bizCard = await getBusinessCard(userId, Number(agent.business_card_id)); } catch { bizCard = null; }
+  }
+  const bindKnowledge = agent?.bind_knowledge !== false;
+  let legacyKnowledge: any[] = [];
+  if (bindKnowledge && !bizCard) {
+    try { legacyKnowledge = await getEnterpriseKnowledges(userId); } catch { legacyKnowledge = []; }
+  }
   const agentStyles = Array.isArray(agent?.style) ? agent.style.filter(Boolean).join('、') : '';
   const agentPersona = agent
     ? [
@@ -1382,9 +1530,11 @@ async function decideLeadReply(
         .join('\n')
     : '';
 
-  const digest = buildKnowledgeDigest(knowledge) || '（企业智库为空）';
+  const bizDigest = buildBusinessCardDigest(bizCard, companyProfile);
+  const legacyDigest = !bizCard && legacyKnowledge.length ? buildKnowledgeDigest(legacyKnowledge) : '';
+  const digest = [bizDigest, legacyDigest ? `补充企业通用资料（仅作背景参考）：\n${legacyDigest}` : ''].filter(Boolean).join('\n\n') || '（尚未配置业务卡片知识，回答时保持通用礼貌，不编造具体参数）';
   const system = [
-    '你是企业抖音私信客服，负责评论区截流后的私信跟进。',
+    bizCard ? `你是企业抖音私信客服，当前只代表【${bizCard.name}】这一项业务跟进客户咨询。` : '你是企业抖音私信客服，负责评论区截流后的私信跟进。',
     '任务：判断对方最新消息是否属于「简单问题」并给出回复；复杂问题必须转人工。',
     '简单问题：产品有无、规格型号、库存、发货、地址、营业时间、价格区间、案例资料、怎么购买等可直接回答的问题。',
     '复杂问题（转人工）：砍价议价、投诉售后、定制方案、合同发票、要求加微信/留电话、要求上门、情绪激烈、与业务无关。',
@@ -1399,7 +1549,7 @@ async function decideLeadReply(
     .map((m) => `${m.direction === 'out' ? '我方' : '对方'}：${m.content}`)
     .join('\n');
   const user = [
-    `企业智库：\n${digest}`,
+    `业务知识与产品资料：\n${digest}`,
     `对方昵称：${lead.user_name || '抖音用户'}`,
     lead.comment_content ? `对方原评论：${lead.comment_content}` : '',
     lead.demand_summary ? `意向摘要：${lead.demand_summary}` : '',

@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import { pool, query } from '../db';
 import { claimCommentTask, createCommentTask, createGrowthExposureTask, getGrowthTestMode } from './growthRepository';
 import { createGroupTask, createMomentTask } from './growthWecom';
+import { normalizePlanType, PLAN_TYPE_ALLOWED_STAGES } from './growthPlanTypes';
 
 export type NodeType = 'single' | 'loop' | 'trigger';
 export type NodeStage =
@@ -43,6 +44,11 @@ export interface ComprehensiveSaveInput {
   goal?: string;
   graph?: any;
   nodes?: ComprehensiveNodeInput[];
+  plan_type?: string;
+  business_card_id?: number | null;
+  category?: string;
+  preset_key?: string;
+  key_config?: any;
 }
 
 const STAGE_SET = new Set([
@@ -75,12 +81,13 @@ function normalizeNode(input: ComprehensiveNodeInput): ComprehensiveNodeInput {
 
 export async function listComprehensiveTasks(userId: number) {
   const result = await query(
-    `SELECT t.*,
+    `SELECT t.*, bc.name AS business_card_name, bc.theme_color AS business_card_color,
             (SELECT COUNT(*)::int FROM growth_comprehensive_node n WHERE n.task_id = t.id) AS node_count,
             (SELECT COUNT(*)::int FROM growth_comprehensive_node n
              WHERE n.task_id = t.id AND n.status IN ('pending','running')) AS active_node_count,
             (SELECT MAX(n.last_run_at) FROM growth_comprehensive_node n WHERE n.task_id = t.id) AS last_run_at
      FROM growth_comprehensive_task t
+     LEFT JOIN growth_business_card bc ON bc.id = t.business_card_id
      WHERE t.user_id = $1
      ORDER BY t.created_at DESC
      LIMIT 100`,
@@ -114,35 +121,57 @@ export async function saveComprehensiveTask(
   try {
     await client.query('BEGIN');
     let taskId = Number(id) || 0;
+    let curPlanType = normalizePlanType(input.plan_type);
     if (taskId) {
       const owned = await client.query(
-        `SELECT id FROM growth_comprehensive_task WHERE id = $1 AND user_id = $2`,
+        `SELECT plan_type FROM growth_comprehensive_task WHERE id = $1 AND user_id = $2`,
         [taskId, userId],
       );
       if (!owned.rows[0]) {
         await client.query('ROLLBACK');
         return { error: '综合任务不存在' as const };
       }
-      await client.query(
-        `UPDATE growth_comprehensive_task
-         SET name = $3, goal = $4, graph = COALESCE($5::jsonb, graph), updated_at = NOW()
-         WHERE id = $1 AND user_id = $2`,
-        [taskId, userId, name, input.goal || null, input.graph ? JSON.stringify(input.graph) : null],
-      );
+      curPlanType = input.plan_type !== undefined ? normalizePlanType(input.plan_type) : normalizePlanType(owned.rows[0].plan_type);
+      // 只更新调用方显式传入的字段，避免节点编辑器保存 name/nodes 时覆盖卡片墙设置的 category / business_card_id
+      const sets: string[] = ['name = $3', 'goal = $4', 'graph = COALESCE($5::jsonb, graph)', 'updated_at = NOW()'];
+      const params: any[] = [taskId, userId, name, input.goal || null, input.graph ? JSON.stringify(input.graph) : null];
+      const pushSet = (sql: string, val: any) => { params.push(val); sets.push(`${sql} = $${params.length}`); };
+      if (input.plan_type !== undefined) pushSet('plan_type', curPlanType);
+      if (input.business_card_id !== undefined) pushSet('business_card_id', input.business_card_id ? Number(input.business_card_id) : null);
+      if (input.category !== undefined) pushSet('category', String(input.category || '默认分组').slice(0, 64));
+      if (input.preset_key !== undefined) pushSet('preset_key', input.preset_key ? String(input.preset_key).slice(0, 64) : null);
+      if (input.key_config !== undefined) {
+        params.push(input.key_config && typeof input.key_config === 'object' ? JSON.stringify(input.key_config) : null);
+        sets.push(`key_config = $${params.length}::jsonb`);
+      }
+      await client.query(`UPDATE growth_comprehensive_task SET ${sets.join(', ')} WHERE id = $1 AND user_id = $2`, params);
     } else {
       const inserted = await client.query(
-        `INSERT INTO growth_comprehensive_task (user_id, name, goal, status, graph)
-         VALUES ($1, $2, $3, 'draft', COALESCE($4::jsonb, '{}'::jsonb))
+        `INSERT INTO growth_comprehensive_task (user_id, name, goal, status, graph, plan_type, business_card_id, category, preset_key, key_config)
+         VALUES ($1, $2, $3, 'draft', COALESCE($4::jsonb, '{}'::jsonb), $5, $6, $7, $8, $9::jsonb)
          RETURNING id`,
-        [userId, name, input.goal || null, input.graph ? JSON.stringify(input.graph) : null],
+        [
+          userId,
+          name,
+          input.goal || null,
+          input.graph ? JSON.stringify(input.graph) : null,
+          curPlanType,
+          input.business_card_id ? Number(input.business_card_id) : null,
+          String(input.category || '默认分组').slice(0, 64) || '默认分组',
+          input.preset_key ? String(input.preset_key).slice(0, 64) : null,
+          input.key_config && typeof input.key_config === 'object' ? JSON.stringify(input.key_config) : null,
+        ],
       );
       taskId = Number(inserted.rows[0].id);
     }
 
     if (Array.isArray(input.nodes)) {
+      // 统一节点模式白名单：不同计划类型只包含各自允许的节点种类
+      const allowedStages = PLAN_TYPE_ALLOWED_STAGES[curPlanType] || PLAN_TYPE_ALLOWED_STAGES.comprehensive;
+      const validNodes = input.nodes.filter((n) => allowedStages.includes(String(n.stage) as any));
       const keepKeys: string[] = [];
-      for (let i = 0; i < input.nodes.length; i += 1) {
-        const node = normalizeNode(input.nodes[i]);
+      for (let i = 0; i < validNodes.length; i += 1) {
+        const node = normalizeNode(validNodes[i]);
         keepKeys.push(node.node_key);
         const seq = Number(node.seq) || i + 1;
         const existing = await client.query(
@@ -812,7 +841,33 @@ async function enableWatchForAccounts(userId: number, accountIds: number[], inte
 }
 
 async function executeStage(userId: number, node: any) {
-  const config = node.config && typeof node.config === 'object' ? node.config : {};
+  const baseConfig = node.config && typeof node.config === 'object' ? node.config : {};
+  // 业务卡片驱动：节点未填的行业 / 地区 / 需求 / 关键词自动由该计划绑定的业务卡片补齐（节点已填优先）
+  let bizCard: any = null;
+  try {
+    const tRes = await query(`SELECT business_card_id FROM growth_comprehensive_task WHERE id = $1`, [node.task_id]);
+    const bcId = tRes.rows[0]?.business_card_id;
+    if (bcId) {
+      bizCard = (await query(`SELECT * FROM growth_business_card WHERE id = $1 AND user_id = $2`, [bcId, userId])).rows[0] || null;
+    }
+  } catch {
+    bizCard = null;
+  }
+  const config: any = { ...baseConfig };
+  if (bizCard) {
+    if (!config.scope_industry && bizCard.industry) config.scope_industry = bizCard.industry;
+    if (!config.scope_region && bizCard.region) config.scope_region = bizCard.region;
+    if (!config.needs) {
+      const combined = [bizCard.needs, bizCard.target_customers].map((s) => String(s || '').trim()).filter(Boolean).join('；');
+      if (combined) config.needs = combined.slice(0, 300);
+    }
+    if (!config.keyword && (!Array.isArray(config.keywords) || config.keywords.length === 0) && Array.isArray(bizCard.keywords) && bizCard.keywords.length) {
+      config.keyword = String(bizCard.keywords[0] || '');
+      if (node.stage === 'comment' && (!Array.isArray(config.keywords) || config.keywords.length === 0)) {
+        config.keywords = bizCard.keywords.slice(0, 6).map(String);
+      }
+    }
+  }
 
   if (node.stage === 'content_produce') {
     const plan = await planContentTasksForNode(userId, node, config);

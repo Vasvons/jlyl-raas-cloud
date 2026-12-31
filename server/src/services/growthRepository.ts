@@ -1187,6 +1187,7 @@ export async function updateGrowthAgent(
     bind_knowledge?: boolean;
     bind_product?: boolean;
     status?: string;
+    business_card_id?: number | null;
   },
 ) {
   const sets: string[] = ['updated_at = NOW()'];
@@ -1207,6 +1208,7 @@ export async function updateGrowthAgent(
   if (input.bind_knowledge !== undefined) push('bind_knowledge', Boolean(input.bind_knowledge));
   if (input.bind_product !== undefined) push('bind_product', Boolean(input.bind_product));
   if (input.status !== undefined) push('status', input.status === 'paused' ? 'paused' : 'active');
+  if (input.business_card_id !== undefined) push('business_card_id', input.business_card_id ? Number(input.business_card_id) : null);
   params.push(agentId, userId);
   const result = await query(
     `UPDATE growth_agent SET ${sets.join(', ')}
@@ -3122,16 +3124,21 @@ export async function completeCommentTask(
       }
     }
 
-    // 账号归属业务员时，自动私信开场白使用该业务员的自我介绍
+    // 账号归属业务员时，开场白优先围绕业务员绑定的「业务卡片」展开，叠加业务员人设介绍
     let agentIntro = '';
     if (task.auto_dm !== false && task.account_id) {
       const agentRow = await client.query(
-        `SELECT ga.intro FROM growth_agent ga
+        `SELECT ga.intro, bc.pitch AS bc_pitch, bc.selling_points AS bc_sp
+         FROM growth_agent ga
          JOIN platform_auth pa ON pa.growth_agent_id = ga.id
+         LEFT JOIN growth_business_card bc ON bc.id = ga.business_card_id
          WHERE pa.id = $1`,
         [task.account_id],
       );
-      agentIntro = agentRow.rows[0]?.intro || '';
+      const pitchLead = String(agentRow.rows[0]?.bc_pitch || agentRow.rows[0]?.bc_sp || '').trim();
+      agentIntro = pitchLead
+        ? `${pitchLead}。${agentRow.rows[0]?.intro || ''}`
+        : agentRow.rows[0]?.intro || '';
     }
 
     if (payload.status === 'done' && Array.isArray(payload.comments)) {
@@ -3562,22 +3569,40 @@ async function runGrowthAiRefinementBatch(userId: number, commentIds: number[]) 
   const rows = cRes.rows;
   const ctxRow = rows[0];
 
-  // 业务员人设 + 企业知识库摘要（仅作背景理解，严禁直接照抄人设）
+  // 业务员人设 + 精准业务卡片知识（若业务员绑定了业务卡，只用该业务卡片，严禁多业务混拼串台）
   let agent: any = null;
   if (ctxRow.eff_account_id) {
     const agRes = await query(
-      `SELECT ga.name, ga.role, ga.intro, ga.limits, ga.style
-       FROM growth_agent ga JOIN platform_auth pa ON pa.growth_agent_id = ga.id WHERE pa.id = $1 LIMIT 1`,
+      `SELECT ga.name, ga.role, ga.intro, ga.limits, ga.style, ga.business_card_id,
+              bc.name AS bc_name, bc.pitch AS bc_pitch, bc.products_services AS bc_products, bc.selling_points AS bc_sp
+       FROM growth_agent ga
+       JOIN platform_auth pa ON pa.growth_agent_id = ga.id
+       LEFT JOIN growth_business_card bc ON bc.id = ga.business_card_id
+       WHERE pa.id = $1 LIMIT 1`,
       [ctxRow.eff_account_id],
     );
     agent = agRes.rows[0] || null;
   }
   let knowledgeDigest = '';
-  try {
-    const ks = await getEnterpriseKnowledges(userId);
-    knowledgeDigest = JSON.stringify(ks || []).slice(0, 1800);
-  } catch {
-    knowledgeDigest = '';
+  if (agent?.bc_name) {
+    knowledgeDigest = [
+      `业务卡片：${agent.bc_name}`,
+      agent.bc_products ? `主营产品服务：${String(agent.bc_products).slice(0, 200)}` : '',
+      agent.bc_sp ? `核心卖点：${String(agent.bc_sp).slice(0, 160)}` : '',
+      agent.bc_pitch ? `沟通要点：${String(agent.bc_pitch).slice(0, 160)}` : '',
+    ].filter(Boolean).join('；');
+  } else {
+    try {
+      const ks = await getEnterpriseKnowledges(userId);
+      knowledgeDigest = (ks || []).slice(0, 2).map((k: any) => [
+        k.company_short_name || k.company_full_name || '',
+        k.industry || '',
+        k.products_services || '',
+        k.product_features || '',
+      ].filter(Boolean).join(' ')).join('；').slice(0, 1000);
+    } catch {
+      knowledgeDigest = '';
+    }
   }
 
   const libExamples = resolveIntentLibrary({
