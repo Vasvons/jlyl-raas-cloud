@@ -8,6 +8,7 @@ import express from 'express';
 import { authMiddleware } from '../auth';
 import {
   listGrowthAccounts,
+  getGrowthAccountStorageState,
   createGrowthAccount,
   updateGrowthAccount,
   deleteGrowthAccount,
@@ -230,6 +231,16 @@ router.get('/accounts', async (req, res) => {
   try {
     const list = await listGrowthAccounts(getUserId(req));
     res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/accounts/:id/storage-state', async (req, res) => {
+  try {
+    const data = await getGrowthAccountStorageState(getUserId(req), Number(req.params.id));
+    if (!data) return fail(res, '账号不存在', 404);
+    res.json({ code: 200, data });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

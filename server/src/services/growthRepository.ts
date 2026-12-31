@@ -214,11 +214,36 @@ export async function listGrowthAccounts(userId: number) {
      LEFT JOIN growth_device gd ON gd.machine_id = pa.run_device_id AND gd.user_id = $1::int
      WHERE pa.platform IN ('dy', 'xhs', 'sph')
        AND pa.platform_type = 'growth'
-       AND pa.user_id = $1
+       AND pa.user_id = $1::text
      ORDER BY pa.created_at DESC`,
     [String(userId)],
   );
   return result.rows;
+}
+
+/** 读取获客账号登录态（含绑定代理，供桌面端登录态自检使用，只读不占用租约） */
+export async function getGrowthAccountStorageState(userId: number, accountId: number) {
+  const result = await query(
+    `SELECT pa.id, pa.platform, pa.account_name, pa.avatar_url, pa.storage_state,
+            pa.expires_at, pa.health_status, pa.status,
+            pp.endpoint AS proxy_endpoint, pp.username AS proxy_username, pp.password AS proxy_password
+     FROM platform_auth pa
+     LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+     WHERE pa.id = $1 AND pa.user_id = $2::text AND pa.platform_type = 'growth'`,
+    [accountId, String(userId)],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  let proxy = null;
+  if (row.proxy_endpoint) {
+    let password = row.proxy_password || '';
+    try { password = decrypt(password); } catch { /* 兼容明文存量数据 */ }
+    proxy = { endpoint: row.proxy_endpoint, username: row.proxy_username || '', password };
+  }
+  delete row.proxy_endpoint;
+  delete row.proxy_username;
+  delete row.proxy_password;
+  return { ...row, account_proxy: proxy };
 }
 
 /* ---------------- 运行设备（每台电脑的账号上限 / 独占租约） ---------------- */
