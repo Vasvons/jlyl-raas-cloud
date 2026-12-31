@@ -694,10 +694,15 @@ function stringValue(value: any, max = 500): string {
 /** 评论筛选条件：只保留当前支持的意向分与包含/排除词 */
 function commentFiltersOf(config: any) {
   const raw = config?.filters && typeof config.filters === 'object' ? config.filters : {};
+  const levels = Array.isArray(raw.intent_levels)
+    ? Array.from(new Set(raw.intent_levels.map((x: any) => String(x).toUpperCase()).filter((x: string) => ['A', 'B', 'C'].includes(x))))
+    : [];
   return {
     min_score: Math.max(0, Math.min(100, Number(raw.min_score) || 0)),
     include_words: stringList(raw.include_words),
     exclude_words: stringList(raw.exclude_words),
+    ...(levels.length > 0 ? { intent_levels: levels } : {}),
+    comment_days: Math.max(0, Math.min(365, Number(raw.comment_days) || 0)),
   };
 }
 

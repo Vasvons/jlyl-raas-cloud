@@ -26,6 +26,7 @@ import {
   dequeueCommentTask,
   completeCommentTask,
   listComments,
+  getGrowthLeadDailyStats,
   createDmTask,
   createDirectDmTask,
   listDmTasks,
@@ -702,13 +703,18 @@ router.post('/comment-tasks/:id/cancel', async (req, res) => {
 /** v3.0 领取任务模板：模板可复用，同一模板可被多个业务员/账号分别领取 */
 router.post('/comment-tasks/:id/claim', async (req, res) => {
   try {
-    const { agent_id, account_ids } = req.body || {};
+    const { agent_id, account_ids, max_comments, intent_levels, comment_days } = req.body || {};
     if (!agent_id) return fail(res, '请选择业务员');
     const result = await claimCommentTask(
       getUserId(req),
       Number(req.params.id),
       Number(agent_id),
       Array.isArray(account_ids) ? account_ids.map(Number).filter(Boolean) : undefined,
+      {
+        max_comments: max_comments !== undefined ? Number(max_comments) : undefined,
+        intent_levels: Array.isArray(intent_levels) ? intent_levels.map(String) : undefined,
+        comment_days: comment_days !== undefined ? Number(comment_days) : undefined,
+      },
     );
     if ('error' in result) return fail(res, String(result.error));
     res.json({ code: 200, data: result });
@@ -789,8 +795,19 @@ router.get('/comments', async (req, res) => {
       level: req.query.level ? String(req.query.level) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
+      date: req.query.date ? String(req.query.date) : undefined,
+      groupByLead: req.query.groupByLead === 'true' || req.query.groupByLead === '1',
     });
     res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.get('/lead-daily-stats', async (req, res) => {
+  try {
+    const data = await getGrowthLeadDailyStats(getUserId(req), req.query.month ? String(req.query.month) : undefined);
+    res.json({ code: 200, data });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

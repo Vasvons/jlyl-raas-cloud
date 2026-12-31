@@ -6,15 +6,29 @@
  *  - 触发节点按条件评估（好友通过 / 线索回信 / 新评论线索）
  */
 import { runDueComprehensiveNodes } from './growthComprehensive';
+import { runAllUsersLeadRetentionCleanup } from './growthRepository';
 
 let timer: NodeJS.Timeout | null = null;
 let running = false;
+let lastRetentionRunAt = 0;
 
 async function tick() {
   if (running) return;
   running = true;
   try {
     await runDueComprehensiveNodes();
+    // 线索保留期限自动清理：首次启动延迟约 2 分钟后执行一次，之后每 6 小时执行一次
+    const now = Date.now();
+    if (lastRetentionRunAt === 0) lastRetentionRunAt = now - 5 * 60 * 1000;
+    if (now - lastRetentionRunAt >= 6 * 60 * 60 * 1000) {
+      lastRetentionRunAt = now;
+      try {
+        await runAllUsersLeadRetentionCleanup();
+        console.log('[LeadRetention] 周期线索保留期限清理完成');
+      } catch (e: any) {
+        console.warn('[LeadRetention] 周期清理异常:', e?.message || e);
+      }
+    }
   } catch (err: any) {
     console.error('[GrowthComprehensive] 调度异常:', err?.message || err);
   } finally {

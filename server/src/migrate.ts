@@ -4696,6 +4696,17 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS custom_high_examples JSONB`);
     await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS custom_negative_examples JSONB`);
 
+    // v2.19.0：「评论截流 = 采集线索」理念升级（评论发布日期、线索保留期限、领取参数覆盖、线索转化时间）
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS lead_retention_months INTEGER NOT NULL DEFAULT 3`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS comment_date DATE`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comment_user_created ON growth_comment(user_id, created_at)`);
+    await client.query(`ALTER TABLE growth_lead ADD COLUMN IF NOT EXISTS converted_at TIMESTAMP`);
+    await client.query(`UPDATE growth_lead SET converted_at = updated_at WHERE stage = 'converted' AND converted_at IS NULL`);
+    await client.query(`ALTER TABLE growth_comment_claim ADD COLUMN IF NOT EXISTS override_config JSONB`);
+    await client.query(
+      `UPDATE growth_comment SET comment_date = (comment_time::date) WHERE comment_date IS NULL AND comment_time ~ '^\\d{4}-\\d{2}-\\d{2}'`,
+    ).catch(() => {});
+
     console.log('[Migrate] 数据库迁移完成');
   } finally {
     client.release();

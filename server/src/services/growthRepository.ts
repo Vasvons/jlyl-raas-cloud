@@ -280,7 +280,7 @@ export function scoreGrowthComment(
 
 /** 读取用户自定义意向例句库与自动私信最低意向等级 */
 export async function getGrowthIntentRuleConfig(userId: number) {
-  const r = await query(`SELECT auto_dm_min_level, custom_high_examples, custom_negative_examples FROM growth_user_setting WHERE user_id = $1`, [userId]);
+  const r = await query(`SELECT auto_dm_min_level, custom_high_examples, custom_negative_examples, lead_retention_months FROM growth_user_setting WHERE user_id = $1`, [userId]);
   const row = r.rows[0] || {};
   const customHigh = Array.isArray(row.custom_high_examples) ? row.custom_high_examples : [];
   const customNegative = Array.isArray(row.custom_negative_examples) ? row.custom_negative_examples : [];
@@ -289,13 +289,31 @@ export async function getGrowthIntentRuleConfig(userId: number) {
     auto_dm_min_level: row.auto_dm_min_level === 'B' ? 'B' : 'A',
     custom_high_examples: customHigh,
     custom_negative_examples: customNegative,
+    lead_retention_months: normalizeLeadRetentionMonths(row.lead_retention_months),
     preview_high: generalLib.high.slice(0, 36),
     preview_negative: generalLib.negative.slice(0, 24),
   };
 }
 
-/** 保存用户意向规则配置（UPSERT 只更新意向相关 3 个字段，绝不触碰 test_mode / ai_intent_enabled） */
-export async function saveGrowthIntentRuleConfig(userId: number, input: { auto_dm_min_level?: string; custom_high_examples?: string[]; custom_negative_examples?: string[] }) {
+export function normalizeLeadRetentionMonths(raw: any): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 3;
+  if (n === 0) return 0;
+  if (n <= 1) return 1;
+  if (n <= 3) return 3;
+  return 6;
+}
+
+/** 保存用户意向规则配置（UPSERT 只更新意向与线索保留期限字段，绝不触碰 test_mode / ai_intent_enabled） */
+export async function saveGrowthIntentRuleConfig(
+  userId: number,
+  input: {
+    auto_dm_min_level?: string;
+    custom_high_examples?: string[];
+    custom_negative_examples?: string[];
+    lead_retention_months?: number;
+  },
+) {
   const cur = await getGrowthIntentRuleConfig(userId);
   const minLevel = input.auto_dm_min_level !== undefined ? (input.auto_dm_min_level === 'B' ? 'B' : 'A') : cur.auto_dm_min_level;
   const cleanList = (arr: any, old: string[]) => {
@@ -304,17 +322,234 @@ export async function saveGrowthIntentRuleConfig(userId: number, input: { auto_d
   };
   const high = cleanList(input.custom_high_examples, cur.custom_high_examples);
   const neg = cleanList(input.custom_negative_examples, cur.custom_negative_examples);
+  const retention = input.lead_retention_months !== undefined ? normalizeLeadRetentionMonths(input.lead_retention_months) : cur.lead_retention_months;
   await query(
-    `INSERT INTO growth_user_setting (user_id, auto_dm_min_level, custom_high_examples, custom_negative_examples, updated_at)
-     VALUES ($1, $2, $3::jsonb, $4::jsonb, NOW())
+    `INSERT INTO growth_user_setting (user_id, auto_dm_min_level, custom_high_examples, custom_negative_examples, lead_retention_months, updated_at)
+     VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, NOW())
      ON CONFLICT (user_id) DO UPDATE SET
        auto_dm_min_level = EXCLUDED.auto_dm_min_level,
        custom_high_examples = EXCLUDED.custom_high_examples,
        custom_negative_examples = EXCLUDED.custom_negative_examples,
+       lead_retention_months = EXCLUDED.lead_retention_months,
        updated_at = NOW()`,
-    [userId, minLevel, JSON.stringify(high), JSON.stringify(neg)],
+    [userId, minLevel, JSON.stringify(high), JSON.stringify(neg), retention],
   );
+  // 保存期限设置后立即异步执行一次该用户的过期清理（不阻塞接口返回）
+  if (retention > 0) {
+    setImmediate(() => {
+      cleanupExpiredLeadsForUser(userId).catch((e) => console.warn('[LeadRetention] 即时清理失败:', e?.message || e));
+    });
+  }
   return getGrowthIntentRuleConfig(userId);
+}
+
+/* ---------------- 线索时间解析与保留期限清理（v2.19.0） ---------------- */
+
+function bjNowParts(): { y: number; m: number; d: number } {
+  const t = new Date(Date.now() + 8 * 3600 * 1000);
+  return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() };
+}
+
+function fmtYmd(y: number, m: number, d: number): string {
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+/** 把抖音评论时间文案（刚刚 / 3小时前 / 昨天 / 3天前 / 2周前 / 2个月前 / 2025-11-02 / 11-02 / 11月2日）解析为 YYYY-MM-DD；无法识别返回 null */
+export function parseCommentDateText(input: string): string | null {
+  const s = String(input || '').trim().replace(/[·\s].*$/, '');
+  if (!s) return null;
+  const { y, m, d } = bjNowParts();
+  const baseUtc = Date.UTC(y, m - 1, d);
+  const dayMs = 86400000;
+  const shift = (daysAgo: number) => {
+    const t = new Date(baseUtc - daysAgo * dayMs);
+    return fmtYmd(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+  };
+  if (/刚刚|^now$/i.test(s)) return shift(0);
+  if (/^\d+\s*秒前$/.test(s) || /^\d+\s*分钟前$/.test(s) || /^\d+\s*小时前$/.test(s)) return shift(0);
+  if (/^昨天/.test(s)) return shift(1);
+  if (/^前天/.test(s)) return shift(2);
+  const dayM = s.match(/^(\d+)\s*天前$/);
+  if (dayM) return shift(Number(dayM[1]));
+  const weekM = s.match(/^(\d+)\s*(?:周|星期)前$/);
+  if (weekM) return shift(Number(weekM[1]) * 7);
+  const monM = s.match(/^(\d+)\s*个?月前$/);
+  if (monM) return shift(Math.round(Number(monM[1]) * 30));
+  const yrM = s.match(/^(\d+)\s*年前$/);
+  if (yrM) return shift(Number(yrM[1]) * 365);
+  const fullM = s.match(/^(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})/);
+  if (fullM) {
+    const yy = Number(fullM[1]), mm = Number(fullM[2]), dd = Number(fullM[3]);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) return fmtYmd(yy, mm, dd);
+  }
+  const mdM = s.match(/^(\d{1,2})[-月/.](\d{1,2})/);
+  if (mdM) {
+    const mm = Number(mdM[1]), dd = Number(mdM[2]);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      // 月日大于今天（未来日期）说明是去年发布的评论
+      const yy = mm > m || (mm === m && dd > d) ? y - 1 : y;
+      return fmtYmd(yy, mm, dd);
+    }
+  }
+  return null;
+}
+
+function normalizeIntentLevels(raw: any): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const list = Array.from(new Set(raw.map((x) => String(x || '').trim().toUpperCase()).filter((x) => ['A', 'B', 'C'].includes(x))));
+  if (list.length === 0 || list.length >= 3) return null;
+  return list;
+}
+
+function commentFreshnessCutoff(commentDays: number): string | null {
+  if (!(commentDays > 0)) return null;
+  const { y, m, d } = bjNowParts();
+  const t = new Date(Date.UTC(y, m - 1, d) - commentDays * 86400000);
+  return fmtYmd(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+}
+
+/** 清理指定用户超过保留期限的未保护线索评论快照（保护已转化、已留资、待办私信与企微好友，保护外键不破坏私信记录） */
+export async function cleanupExpiredLeadsForUser(userId: number): Promise<{ deleted: number }> {
+  const cfg = await getGrowthIntentRuleConfig(userId);
+  const months = normalizeLeadRetentionMonths(cfg.lead_retention_months);
+  if (!months) return { deleted: 0 };
+  const client = await pool.connect();
+  let totalDeleted = 0;
+  try {
+    await client.query('BEGIN');
+    // 单批最多 2000 条，防止超长事务锁表
+    for (let batch = 0; batch < 10; batch++) {
+      const res = await client.query(
+        `SELECT c.id
+         FROM growth_comment c
+         WHERE c.user_id = $1
+           AND c.created_at < (NOW() - ($2::int * INTERVAL '1 month'))
+           AND c.contact_phone IS NULL
+           AND c.contact_wechat IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM growth_lead l
+             WHERE l.user_id = c.user_id
+               AND (l.comment_id = c.id OR (COALESCE(c.author_profile_url, '') <> '' AND l.profile_url = c.author_profile_url))
+               AND (l.stage = 'converted' OR l.wecom_friend_status = 'passed')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM growth_dm_task d
+             WHERE d.comment_id = c.id AND d.status IN ('pending_approval', 'approved', 'sending')
+           )
+         LIMIT 2000`,
+        [userId, months],
+      );
+      const ids = res.rows.map((r: any) => Number(r.id)).filter(Boolean);
+      if (!ids.length) break;
+      await client.query(`UPDATE growth_dm_task SET comment_id = NULL WHERE user_id = $1 AND comment_id = ANY($2::int[])`, [userId, ids]);
+      await client.query(`UPDATE growth_lead SET comment_id = NULL WHERE user_id = $1 AND comment_id = ANY($2::int[])`, [userId, ids]);
+      const del = await client.query(`DELETE FROM growth_comment WHERE user_id = $1 AND id = ANY($2::int[])`, [userId, ids]);
+      totalDeleted += Number(del.rowCount) || 0;
+      if (ids.length < 2000) break;
+    }
+    await client.query('COMMIT');
+    if (totalDeleted > 0) {
+      await auditGrowth(userId, 'lead.retention_cleanup', 'user_setting', userId, { retention_months: months, deleted: totalDeleted }).catch(() => {});
+    }
+    return { deleted: totalDeleted };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function runAllUsersLeadRetentionCleanup(): Promise<void> {
+  const r = await query(`SELECT user_id FROM growth_user_setting WHERE COALESCE(lead_retention_months, 3) > 0`);
+  for (const row of r.rows) {
+    try {
+      await cleanupExpiredLeadsForUser(Number(row.user_id));
+    } catch (e: any) {
+      console.warn(`[LeadRetention] 用户 ${row.user_id} 定期清理失败:`, e?.message || e);
+    }
+  }
+}
+
+/** 月度每日战报统计（供评论截流最左侧竖向日期轨）：私信条数、回复率（当天发出私信的线索中已有回复占比）、转化数 */
+export async function getGrowthLeadDailyStats(userId: number, month?: string) {
+  const { y: curY, m: curM } = bjNowParts();
+  let yy = curY, mm = curM;
+  const mmMatch = String(month || '').match(/^(\d{4})-(\d{2})$/);
+  if (mmMatch) {
+    const ty = Number(mmMatch[1]), tm = Number(mmMatch[2]);
+    if (ty >= 2020 && ty <= 2100 && tm >= 1 && tm <= 12) { yy = ty; mm = tm; }
+  }
+  const monthStartLocal = new Date(Date.UTC(yy, mm - 1, 1));
+  const nextMonthLocal = new Date(Date.UTC(yy, mm, 1));
+  const daysInMonth = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+  // 数据库时间列存的是 UTC 时钟值（TIMESTAMP WITHOUT TIME ZONE），减 8h 得到北京时间当天边界
+  const startUtc = new Date(monthStartLocal.getTime() - 8 * 3600 * 1000);
+  const endUtc = new Date(nextMonthLocal.getTime() - 8 * 3600 * 1000);
+  const fmtKey = (d: Date) => d.toISOString().slice(0, 10);
+
+  const [dmRows, convRows, newLeadRows] = await Promise.all([
+    query(
+      `SELECT (d.sent_at + INTERVAL '8 hours')::date AS day_key,
+              COUNT(DISTINCT COALESCE(NULLIF(d.lead_profile_url, ''), 'dm:' || d.id::text))::int AS sent_leads,
+              COUNT(DISTINCT CASE WHEN l.last_inbound_at IS NOT NULL AND l.last_inbound_at >= d.sent_at
+                                  THEN COALESCE(NULLIF(d.lead_profile_url, ''), 'dm:' || d.id::text) END)::int AS replied_leads
+       FROM growth_dm_task d
+       LEFT JOIN growth_lead l ON l.user_id = d.user_id AND l.profile_url = d.lead_profile_url AND d.lead_profile_url <> ''
+       WHERE d.user_id = $1 AND d.status = 'sent' AND d.sent_at >= $2 AND d.sent_at < $3
+       GROUP BY 1`,
+      [userId, startUtc, endUtc],
+    ),
+    query(
+      `SELECT (COALESCE(converted_at, wecom_friend_synced_at) + INTERVAL '8 hours')::date AS day_key,
+              COUNT(*)::int AS conv_count
+       FROM growth_lead
+       WHERE user_id = $1
+         AND (stage = 'converted' OR wecom_friend_status = 'passed')
+         AND COALESCE(converted_at, wecom_friend_synced_at) IS NOT NULL
+         AND COALESCE(converted_at, wecom_friend_synced_at) >= $2
+         AND COALESCE(converted_at, wecom_friend_synced_at) < $3
+       GROUP BY 1`,
+      [userId, startUtc, endUtc],
+    ),
+    query(
+      `SELECT (c.created_at + INTERVAL '8 hours')::date AS day_key,
+              COUNT(DISTINCT COALESCE(NULLIF(c.author_profile_url, ''), 'ck:' || c.comment_key))::int AS new_leads
+       FROM growth_comment c
+       WHERE c.user_id = $1 AND c.created_at >= $2 AND c.created_at < $3
+       GROUP BY 1`,
+      [userId, startUtc, endUtc],
+    ),
+  ]);
+
+  const toKey = (v: any): string => (v instanceof Date ? fmtKey(v) : String(v || '').slice(0, 10));
+  const dmMap = new Map<string, { sent_leads: number; replied_leads: number }>();
+  for (const r of dmRows.rows) dmMap.set(toKey(r.day_key), { sent_leads: Number(r.sent_leads) || 0, replied_leads: Number(r.replied_leads) || 0 });
+  const convMap = new Map<string, number>();
+  for (const r of convRows.rows) convMap.set(toKey(r.day_key), Number(r.conv_count) || 0);
+  const newMap = new Map<string, number>();
+  for (const r of newLeadRows.rows) newMap.set(toKey(r.day_key), Number(r.new_leads) || 0);
+
+  const days = [];
+  for (let day = 1; day <= daysInMonth; day++) {
+    const key = `${yy}-${String(mm).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const dm = dmMap.get(key) || { sent_leads: 0, replied_leads: 0 };
+    const conv = convMap.get(key) || 0;
+    const nw = newMap.get(key) || 0;
+    days.push({
+      date: key,
+      new_leads: nw,
+      dm_count: dm.sent_leads,
+      reply_count: dm.replied_leads,
+      reply_rate: dm.sent_leads > 0 ? Math.min(100, Math.round((dm.replied_leads / dm.sent_leads) * 100)) : 0,
+      conv_count: conv,
+    });
+  }
+  return { month: `${yy}-${String(mm).padStart(2, '0')}`, days };
 }
 
 /** 本地语义规则试算（零 LLM 消耗，用于界面验证陈述句/夸赞/问价近义是否分得准） */
@@ -1367,7 +1602,11 @@ export async function createCommentTask(
         maxComments,
         input.auto_dm !== false,
         poolMode ? 'pool' : 'draft',
-        JSON.stringify(input.filters || {}),
+        JSON.stringify({
+          ...(input.filters || {}),
+          ...(normalizeIntentLevels(input.filters?.intent_levels) ? { intent_levels: normalizeIntentLevels(input.filters?.intent_levels) } : {}),
+          comment_days: Math.max(0, Math.min(365, Number(input.filters?.comment_days) || 0)),
+        }),
         testCfg.test_mode ? true : input.require_confirm === true,
         testCfg.test_mode,
       ],
@@ -1469,6 +1708,7 @@ export async function claimCommentTask(
   taskId: number,
   agentId: number,
   accountIds?: number[],
+  overrideConfig?: { max_comments?: number; intent_levels?: string[]; comment_days?: number },
 ) {
   const client = await pool.connect();
   try {
@@ -1522,21 +1762,36 @@ export async function claimCommentTask(
       return { error: '该业务员名下没有可执行的抖音账号（需归属该设备）' as const };
     }
 
+    // 领取级筛选覆盖：存到 claim 维度，同模板被不同业务员领取时各自筛选互不干扰（不改动模板本身）
+    const taskFilters = typeof task.filters === 'string' ? JSON.parse(task.filters || '{}') : task.filters || {};
+    const mergedFilters: Record<string, any> = { ...taskFilters };
+    if (overrideConfig?.intent_levels !== undefined) {
+      mergedFilters.intent_levels = normalizeIntentLevels(overrideConfig.intent_levels) || ['A', 'B', 'C'];
+    }
+    if (overrideConfig?.comment_days !== undefined) {
+      mergedFilters.comment_days = Math.max(0, Math.min(365, Number(overrideConfig.comment_days) || 0));
+    }
+    const overrideMax = overrideConfig?.max_comments !== undefined && Number(overrideConfig.max_comments) > 0
+      ? Math.max(1, Math.min(2000, Number(overrideConfig.max_comments)))
+      : undefined;
+    const overridePayload = JSON.stringify({ filters: mergedFilters, ...(overrideMax ? { max_comments: overrideMax } : {}) });
+
     const claims: any[] = [];
     for (const accountId of ids) {
       const upserted = await client.query(
         `INSERT INTO growth_comment_claim
-           (user_id, task_id, agent_id, account_id, machine_id, status, claimed_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'claimed', NOW(), NOW())
+           (user_id, task_id, agent_id, account_id, machine_id, status, claimed_at, updated_at, override_config)
+         VALUES ($1, $2, $3, $4, $5, 'claimed', NOW(), NOW(), $6::jsonb)
          ON CONFLICT (task_id, account_id) DO UPDATE SET
            agent_id = EXCLUDED.agent_id,
            machine_id = EXCLUDED.machine_id,
            status = CASE WHEN growth_comment_claim.status = 'running' THEN 'running' ELSE 'claimed' END,
            error_msg = NULL,
            claimed_at = NOW(),
-           updated_at = NOW()
+           updated_at = NOW(),
+           override_config = EXCLUDED.override_config
          RETURNING *`,
-        [userId, taskId, agentId, accountId, device.machine_id],
+        [userId, taskId, agentId, accountId, device.machine_id, overridePayload],
       );
       claims.push(upserted.rows[0]);
     }
@@ -2561,7 +2816,7 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
     }
     const candidate = await client.query(
       `SELECT t.*, c.id AS claim_id, c.account_id AS claim_account_id, c.agent_id AS claim_agent_id,
-              c.claimed_at AS claim_claimed_at, pa.platform
+              c.claimed_at AS claim_claimed_at, c.override_config AS claim_override_config, pa.platform
        FROM growth_comment_claim c
        JOIN growth_comment_task t ON t.id = c.task_id
        JOIN platform_auth pa ON pa.id = c.account_id
@@ -2645,6 +2900,14 @@ export async function dequeueCommentTask(userId: number, machineId: string) {
       proxy = { endpoint: row.proxy_endpoint, username: row.proxy_username || '', password };
     }
     delete row.proxy_password;
+    // 领取时指定的覆盖筛选参数（意向级别 / 评论新鲜度 / 抓取样本上限）优先于模板默认
+    const claimOv = row.claim_override_config && typeof row.claim_override_config === 'object' ? row.claim_override_config : {};
+    delete row.claim_override_config;
+    const baseFilters = row.filters && typeof row.filters === 'object' ? row.filters : {};
+    row.filters = { ...baseFilters, ...(claimOv.filters || {}) };
+    if (Number(claimOv.max_comments) > 0) {
+      row.max_comments = Math.max(1, Math.min(2000, Number(claimOv.max_comments)));
+    }
     return {
       ...row,
       account_proxy: proxy,
@@ -2846,6 +3109,9 @@ export async function completeCommentTask(
       const excludeWords: string[] = Array.isArray(filters.exclude_words)
         ? filters.exclude_words.map((w: any) => String(w).trim()).filter(Boolean)
         : [];
+      const allowLevels = normalizeIntentLevels(filters.intent_levels);
+      const commentDays = Math.max(0, Math.min(365, Number(filters.comment_days) || 0));
+      const freshnessCutoff = commentFreshnessCutoff(commentDays);
       const blacklist = await loadBlacklistSet(userId);
       for (const item of payload.comments) {
         const content = String(item.content || '').trim();
@@ -2863,14 +3129,20 @@ export async function completeCommentTask(
           extraContext: String(item.video_title || ''),
         }, intentCustom);
         if (scored.score < minScore) continue;
+        // 线索入库筛选 1：意向级别门槛（任务/领取配置的 intent_levels 决定哪些线索有资格进线索库）
+        if (allowLevels && !allowLevels.includes(scored.level)) continue;
+        // 线索入库筛选 2：评论发布日期新鲜度（只把近 N 天发布的评论用户作为有效新线索，老评论不凑数）
+        const parsedCDate = parseCommentDateText(item.comment_time || '');
+        if (freshnessCutoff && item.comment_time && parsedCDate && parsedCDate < freshnessCutoff) continue;
+        const commentDateVal = parsedCDate || commentFreshnessCutoff(0) || fmtYmd(bjNowParts().y, bjNowParts().m, bjNowParts().d);
         const contact = extractContactInfo(content);
         const result = await client.query(
           `INSERT INTO growth_comment
              (user_id, task_id, account_id, platform, video_url, video_title, source_keyword, comment_key,
               author_name, author_avatar, author_profile_url, content, like_count, reply_count,
-              region, comment_time, intent_score, intent_level, matched_keywords, demand_summary,
+              region, comment_time, comment_date, intent_score, intent_level, matched_keywords, demand_summary,
               contact_phone, contact_wechat, is_test)
-           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+           VALUES ($1,$2,$3,'dy',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::date,$17,$18,$19,$20,$21,$22,$23)
            ON CONFLICT (user_id, platform, comment_key)
            DO UPDATE SET
              task_id = EXCLUDED.task_id,
@@ -2882,13 +3154,15 @@ export async function completeCommentTask(
              like_count = EXCLUDED.like_count,
              reply_count = EXCLUDED.reply_count,
              content = EXCLUDED.content,
+             comment_time = EXCLUDED.comment_time,
+             comment_date = COALESCE(EXCLUDED.comment_date, growth_comment.comment_date),
              intent_score = EXCLUDED.intent_score,
              intent_level = EXCLUDED.intent_level,
              matched_keywords = EXCLUDED.matched_keywords,
              demand_summary = EXCLUDED.demand_summary,
              contact_phone = COALESCE(EXCLUDED.contact_phone, growth_comment.contact_phone),
              contact_wechat = COALESCE(EXCLUDED.contact_wechat, growth_comment.contact_wechat)
-           RETURNING id, (xmax = 0) AS inserted, intent_level, author_name, author_profile_url, status`,
+           RETURNING id, (xmax = 0) AS inserted, content, intent_level, author_name, author_profile_url, status`,
           [
             userId,
             taskId,
@@ -2905,6 +3179,7 @@ export async function completeCommentTask(
             Number(item.reply_count) || 0,
             item.region || '',
             item.comment_time || '',
+            commentDateVal,
             scored.score,
             scored.level,
             JSON.stringify(scored.matched),
@@ -2995,7 +3270,16 @@ export async function completeCommentTask(
 
 export async function listComments(
   userId: number,
-  filters: { taskId?: number; accountId?: number; agentId?: number; level?: string; status?: string; limit?: number },
+  filters: {
+    taskId?: number;
+    accountId?: number;
+    agentId?: number;
+    level?: string;
+    status?: string;
+    limit?: number;
+    date?: string;
+    groupByLead?: boolean;
+  },
 ) {
   const params: any[] = [userId];
   const where: string[] = ['c.user_id = $1'];
@@ -3019,7 +3303,59 @@ export async function listComments(
     params.push(filters.status);
     where.push(`c.status = $${params.length}`);
   }
-  params.push(Math.max(1, Math.min(500, Number(filters.limit) || 200)));
+  // 按日期筛选线索（日期为该线索被采集入库的北京日期，左闭右开区间避免时区歧义）
+  if (filters.date && /^\d{4}-\d{2}-\d{2}$/.test(filters.date)) {
+    params.push(filters.date);
+    where.push(`c.created_at >= ($${params.length}::date::timestamp - INTERVAL '8 hours')`);
+    params.push(filters.date);
+    where.push(`c.created_at < ((($${params.length}::date + 1)::timestamp) - INTERVAL '8 hours')`);
+  }
+  params.push(Math.max(1, Math.min(1000, Number(filters.limit) || 200)));
+  const limitParam = `$${params.length}`;
+
+  if (filters.groupByLead) {
+    // 线索视角：同一个人在同一账号下多条评论合并为一条主线索（取意向分最高且优先已触达的那条作为代表证据），
+    // 并关联会话线索阶段（是否已转化、企微好友通过、未读回信等）
+    const result = await query(
+      `WITH ranked AS (
+         SELECT c.*, pa.account_name, ga.id AS agent_id, ga.name AS agent_name,
+                ROW_NUMBER() OVER (
+                  PARTITION BY COALESCE(c.account_id, 0), COALESCE(NULLIF(c.author_profile_url, ''), 'ck:' || c.comment_key)
+                  ORDER BY c.intent_score DESC, c.created_at DESC
+                ) AS rn,
+                COUNT(*) OVER (
+                  PARTITION BY COALESCE(c.account_id, 0), COALESCE(NULLIF(c.author_profile_url, ''), 'ck:' || c.comment_key)
+                )::int AS author_comment_count
+         FROM growth_comment c
+         LEFT JOIN platform_auth pa ON pa.id = c.account_id
+         LEFT JOIN growth_agent ga ON ga.id = pa.growth_agent_id
+         WHERE ${where.join(' AND ')}
+       )
+       SELECT r.*,
+              l.id AS lead_id, l.stage AS lead_stage, l.unread_count AS lead_unread_count,
+              l.last_inbound_at, l.wecom_friend_status, l.last_message,
+              COALESCE(l.contact_phone, r.contact_phone) AS lead_contact_phone,
+              COALESCE(l.contact_wechat, r.contact_wechat) AS lead_contact_wechat
+       FROM ranked r
+       LEFT JOIN LATERAL (
+         SELECT l2.id, l2.stage, l2.unread_count, l2.last_inbound_at, l2.wecom_friend_status, l2.last_message, l2.contact_phone, l2.contact_wechat
+         FROM growth_lead l2
+         WHERE l2.user_id = $1
+           AND (
+             l2.comment_id = r.id
+             OR (COALESCE(r.author_profile_url, '') <> '' AND l2.profile_url = r.author_profile_url)
+           )
+         ORDER BY (l2.comment_id = r.id) DESC, l2.updated_at DESC NULLS LAST, l2.id DESC
+         LIMIT 1
+       ) l ON TRUE
+       WHERE r.rn = 1
+       ORDER BY r.intent_score DESC, r.created_at DESC
+       LIMIT ${limitParam}`,
+      params,
+    );
+    return result.rows;
+  }
+
   const result = await query(
     `SELECT c.*, pa.account_name, ga.id AS agent_id, ga.name AS agent_name
      FROM growth_comment c
@@ -3027,7 +3363,7 @@ export async function listComments(
      LEFT JOIN growth_agent ga ON ga.id = pa.growth_agent_id
      WHERE ${where.join(' AND ')}
      ORDER BY c.intent_score DESC, c.created_at DESC
-     LIMIT $${params.length}`,
+     LIMIT ${limitParam}`,
     params,
   );
   return result.rows;
@@ -4032,7 +4368,12 @@ export async function updateGrowthLead(
     sets.push(`${sql} = $${params.length}`);
   };
   if (input.auto_reply !== undefined) push('auto_reply', input.auto_reply);
-  if (input.stage !== undefined) push('stage', input.stage);
+  if (input.stage !== undefined) {
+    push('stage', input.stage);
+    if (input.stage === 'converted') {
+      sets.push('converted_at = COALESCE(converted_at, NOW())');
+    }
+  }
   if (input.tags !== undefined) {
     params.push(JSON.stringify(normalizeLeadTags(input.tags)));
     sets.push(`tags = $${params.length}::jsonb`);
