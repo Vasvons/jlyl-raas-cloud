@@ -4684,6 +4684,13 @@ export async function migrate() {
       WHERE c.id = sub.cid AND sub.acc_id IS NOT NULL
     `).catch((e: any) => console.warn('[Migrate] 评论 account_id 归属回填跳过（可忽略）:', e.message));
 
+    // v2.17.42：AI 意向精判开关与精判结果字段（用户级独立开关，默认关闭；规则分先行，AI 异步精判）
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS ai_intent_enabled BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS ai_intent_error TEXT`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS ai_opening TEXT`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS ai_scored BOOLEAN NOT NULL DEFAULT FALSE`);
+    await client.query(`ALTER TABLE growth_comment ADD COLUMN IF NOT EXISTS ai_scored_at TIMESTAMP`);
+
     console.log('[Migrate] 数据库迁移完成');
   } finally {
     client.release();

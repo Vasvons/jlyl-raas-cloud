@@ -11,6 +11,7 @@ import {
   getGrowthAccountStorageState,
   getGrowthTestMode,
   setGrowthTestMode,
+  requestGrowthAiRefineNow,
   clearGrowthTestData,
   createGrowthAccount,
   updateGrowthAccount,
@@ -260,8 +261,8 @@ router.get('/test-mode', async (req, res) => {
 
 router.put('/test-mode', async (req, res) => {
   try {
-    const { test_mode, test_max_comments } = req.body || {};
-    const data = await setGrowthTestMode(getUserId(req), { test_mode, test_max_comments });
+    const { test_mode, test_max_comments, ai_intent_enabled } = req.body || {};
+    const data = await setGrowthTestMode(getUserId(req), { test_mode, test_max_comments, ai_intent_enabled });
     res.json({ code: 200, data });
   } catch (err: any) {
     fail(res, err.message, 500);
@@ -762,6 +763,16 @@ router.get('/comments', async (req, res) => {
       limit: req.query.limit ? Number(req.query.limit) : undefined,
     });
     res.json({ code: 200, data: list });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/comments/ai-refine', async (req, res) => {
+  try {
+    const { ids, limit, force } = req.body || {};
+    const data = await requestGrowthAiRefineNow(getUserId(req), { ids, limit, force });
+    res.json({ code: 200, data });
   } catch (err: any) {
     fail(res, err.message, 500);
   }

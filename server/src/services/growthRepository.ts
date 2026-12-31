@@ -8,6 +8,8 @@ import { query, pool } from '../db';
 import { decrypt } from '../utils/crypto';
 import crypto from 'crypto';
 import { extractContactInfo, loadBlacklistSet, auditGrowth } from './growthAdvanced';
+import { chatCompletion } from './content/aiClient';
+import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
 
 /* ---------------- 类型 ---------------- */
 
@@ -368,9 +370,9 @@ export async function getGrowthAccountStorageState(userId: number, accountId: nu
 
 export const GROWTH_TEST_DEFAULT_MAX_COMMENTS = 50;
 
-export async function getGrowthTestMode(userId: number): Promise<{ test_mode: boolean; test_max_comments: number }> {
+export async function getGrowthTestMode(userId: number): Promise<{ test_mode: boolean; test_max_comments: number; ai_intent_enabled: boolean; ai_intent_error?: string | null }> {
   const result = await query(
-    `SELECT test_mode, test_max_comments FROM growth_user_setting WHERE user_id = $1`,
+    `SELECT * FROM growth_user_setting WHERE user_id = $1`,
     [userId],
   );
   const row = result.rows[0];
@@ -380,12 +382,14 @@ export async function getGrowthTestMode(userId: number): Promise<{ test_mode: bo
       1,
       Math.min(100, Number(row?.test_max_comments) || GROWTH_TEST_DEFAULT_MAX_COMMENTS),
     ),
+    ai_intent_enabled: Boolean(row?.ai_intent_enabled),
+    ai_intent_error: row?.ai_intent_error || null,
   };
 }
 
 export async function setGrowthTestMode(
   userId: number,
-  input: { test_mode?: boolean; test_max_comments?: number },
+  input: { test_mode?: boolean; test_max_comments?: number; ai_intent_enabled?: boolean },
 ) {
   const current = await getGrowthTestMode(userId);
   const nextTest = input.test_mode !== undefined ? Boolean(input.test_mode) : current.test_mode;
@@ -397,14 +401,17 @@ export async function setGrowthTestMode(
         GROWTH_TEST_DEFAULT_MAX_COMMENTS,
     ),
   );
+  const nextAiIntent = input.ai_intent_enabled !== undefined ? Boolean(input.ai_intent_enabled) : current.ai_intent_enabled;
   await query(
-    `INSERT INTO growth_user_setting (user_id, test_mode, test_max_comments, updated_at)
-     VALUES ($1, $2, $3, NOW())
+    `INSERT INTO growth_user_setting (user_id, test_mode, test_max_comments, ai_intent_enabled, ai_intent_error, updated_at)
+     VALUES ($1, $2, $3, $4, NULL, NOW())
      ON CONFLICT (user_id) DO UPDATE SET
        test_mode = EXCLUDED.test_mode,
        test_max_comments = EXCLUDED.test_max_comments,
+       ai_intent_enabled = EXCLUDED.ai_intent_enabled,
+       ai_intent_error = CASE WHEN EXCLUDED.ai_intent_enabled THEN growth_user_setting.ai_intent_error ELSE NULL END,
        updated_at = NOW()`,
-    [userId, nextTest, nextMax],
+    [userId, nextTest, nextMax, nextAiIntent],
   );
   // 开启测试模式时把存量已批准但未发送的私信退回待确认草稿，防止开启前批准的任务被发出去
   if (nextTest) {
@@ -417,8 +424,41 @@ export async function setGrowthTestMode(
   await auditGrowth(userId, 'test_mode.update', 'growth_user_setting', userId, {
     test_mode: nextTest,
     test_max_comments: nextMax,
+    ai_intent_enabled: nextAiIntent,
   });
-  return { test_mode: nextTest, test_max_comments: nextMax };
+  return { test_mode: nextTest, test_max_comments: nextMax, ai_intent_enabled: nextAiIntent, ai_intent_error: nextAiIntent ? current.ai_intent_error || null : null };
+}
+
+/** 首条主动私信合规护栏：检测手机号 / 微信号引导 / 外部链接等易触发平台风控的元素（仅提示与拦截自动发出，不拦截人工审核批准） */
+export function checkFirstDmCompliance(content: string): { risky: boolean; reasons: string[] } {
+  const text = String(content || '');
+  const reasons: string[] = [];
+  if (/1[3-9]\d{9}/.test(text)) reasons.push('手机号');
+  if (/(微信|威信|薇信|微❤|加微|加V|VX|vx|V信|v信)/i.test(text)) reasons.push('微信/导流词');
+  if (/(https?:\/\/|www\.)/i.test(text)) reasons.push('外部链接');
+  if (/(QQ|qq)[号：:\s]*\d{5,12}/.test(text)) reasons.push('QQ号');
+  return { risky: reasons.length > 0, reasons };
+}
+
+/** 未开启 AI 精判时的自然兜底开场白：呼应评论原文 + 精简一句业务员亮点（绝不整段塞入长 intro）+ 低门槛互动钩子 */
+export function buildFallbackOpening(commentContent: string, ruleOpening: string, agentIntro: string): string {
+  const clean = (s: string) => String(s || '').replace(/[#＃@＠][^\s#＠@]*/g, '').replace(/\s+/g, ' ').trim();
+  const rawComment = clean(commentContent).replace(/^["「『]+|["」』]+$/g, '');
+  const shortComment = rawComment.slice(0, 16) + (rawComment.length > 16 ? '…' : '');
+  // 取业务员介绍的第一句话并压缩至 30 字内作为亮点，避免整段广告腔
+  const firstSentence = clean(agentIntro).split(/[。！!；;\n]/)[0] || '';
+  const briefIntro = firstSentence.slice(0, 30) + (firstSentence.length > 30 ? '' : '');
+  const ruleCore = clean(ruleOpening)
+    .replace(/^看到你在评论区的?留言[，,]?/, '')
+    .replace(/^看到你在评论区问「[^」]*」，?/, '')
+    .trim();
+  if (shortComment && ruleCore) {
+    const body = briefIntro
+      ? `看到您留言「${shortComment}」，我们这边${briefIntro.replace(/^我们/, '')}。`
+      : `看到您留言「${shortComment}」，${ruleCore.slice(0, 36)}`;
+    return `${body}方便说下您的具体需求吗？我先发些资料给您参考。`.slice(0, 92);
+  }
+  return String(ruleOpening || '看到您的留言，方便说下具体需求吗？我发些资料给您参考。').slice(0, 92);
 }
 
 /** 一键清空测试数据：只删 is_test=true 的评论与私信草稿，任务模板保留并恢复正常标记 */
@@ -2588,6 +2628,7 @@ async function maybeAutoQueueDm(
   comment: any,
   scored: GrowthCommentScore,
   agentIntro: string,
+  customOpening?: string,
 ): Promise<void> {
   if (task.auto_dm === false) return;
   if (!task.account_id) return;
@@ -2632,15 +2673,20 @@ async function maybeAutoQueueDm(
   const dailyLimit = Math.max(1, Number(policyRes.rows[0]?.daily_limit ?? DM_DAILY_CAP));
   if ((cap.rows[0]?.pending || 0) >= dailyLimit) return;
 
-  // 开场白优先用业务员的自我介绍，体现该业务员的风格与话术
-  const content = String(agentIntro || '').trim() || scored.opening;
+  // 话术：优先 AI 个性化开场白；否则用「呼应评论 + 精简亮点」自然模板（不整段塞入业务员长 intro）
+  const content = String(customOpening || '').trim() || buildFallbackOpening(comment.content || '', scored.opening, agentIntro);
+  // 首条主动私信合规护栏：含手机号/微信引导/外链时强制落待审批，防止自动发出伤号
+  const compliance = checkFirstDmCompliance(content);
   const isTest = Boolean(task.is_test);
-  const nextStatus = isTest ? 'pending_approval' : task.require_confirm === true ? 'pending_approval' : 'approved';
+  const nextStatus = isTest || compliance.risky || task.require_confirm === true ? 'pending_approval' : 'approved';
+  const errorMsg = compliance.risky
+    ? `首条私信含${compliance.reasons.join('、')}，已自动拦截发送；请在私信队列修改文案后批准`
+    : null;
   await client.query(
     `INSERT INTO growth_dm_task
-       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id, is_test)
-     VALUES ($1,$2,$3,$4,'dy',$5,$6,$7,'auto',$8,$9)`,
-    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, content, nextStatus, task.agent_id || null, isTest],
+       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id, is_test, error_msg)
+     VALUES ($1,$2,$3,$4,'dy',$5,$6,$7,'auto',$8,$9,$10)`,
+    [userId, comment.id, comment.author_name || '抖音用户', comment.author_profile_url, task.account_id, content, nextStatus, task.agent_id || null, isTest, errorMsg],
   );
   await client.query(
     `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2`,
@@ -2658,6 +2704,8 @@ export async function completeCommentTask(
   const client = await pool.connect();
   let inserted = 0;
   let updated = 0;
+  const touchedCommentIds: number[] = [];
+  let aiIntentEnabled = false;
   try {
     await client.query('BEGIN');
     const taskRow = await client.query(
@@ -2670,9 +2718,10 @@ export async function completeCommentTask(
     }
     const task = taskRow.rows[0];
     const testRes = await client.query(
-      `SELECT test_mode FROM growth_user_setting WHERE user_id = $1`,
+      `SELECT * FROM growth_user_setting WHERE user_id = $1`,
       [userId],
     );
+    aiIntentEnabled = Boolean(testRes.rows[0]?.ai_intent_enabled);
     const runIsTest = Boolean(task.is_test) || Boolean(testRes.rows[0]?.test_mode);
     task.is_test = runIsTest;
 
@@ -2820,7 +2869,9 @@ export async function completeCommentTask(
           );
         }
 
-        // 采集即私信：A/B 级 + 任务开启自动私信 + 有账号归属时，直接建 approved 私信任务
+        touchedCommentIds.push(Number(row.id));
+        // 采集即私信：A/B 级 + 任务开启自动私信 + 有账号归属时，先按规则分入队（保证业务流不被 AI 延迟或欠费阻断）
+        // 若开启 AI 精判，后台异步精判完成后会二次修正分数/话术，并优化或取消对应的待审批草稿
         await maybeAutoQueueDm(client, userId, task, row, scored, agentIntro);
       }
     }
@@ -2857,6 +2908,16 @@ export async function completeCommentTask(
       payload.status === 'done',
       payload.error_msg || '',
     ).catch(() => {});
+    // 事务外异步触发 AI 语义精判（绝不放在 DB 事务内等待 LLM，避免长事务锁表）
+    if (aiIntentEnabled && payload.status === 'done' && touchedCommentIds.length > 0) {
+      setImmediate(() => {
+        try {
+          enqueueGrowthAiRefinement(userId, touchedCommentIds);
+        } catch (e: any) {
+          console.warn('[GrowthAI] 异步精判入队异常:', e?.message || e);
+        }
+      });
+    }
     return { inserted, updated };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -2908,6 +2969,300 @@ export async function listComments(
   return result.rows;
 }
 
+/* ---------------- AI 意向语义精判（异步队列，用户私有模型配置） ---------------- */
+
+const aiRefineQueues = new Map<number, number[]>();
+const aiRefineRunning = new Set<number>();
+let lastAiIntentErrorGlobal = '';
+
+function parseJsonArrayLoose(text: string): any[] {
+  const raw = String(text || '').trim();
+  const start = raw.indexOf('[');
+  const end = raw.lastIndexOf(']');
+  if (start < 0 || end <= start) throw new Error('模型未返回 JSON 数组');
+  const arr = JSON.parse(raw.slice(start, end + 1));
+  return Array.isArray(arr) ? arr : [];
+}
+
+/** 解析精判模型配置：优先用户私有 use_for_collect 采集模型 → 回退 getDefaultModelConfig（代理严格不跨用平台共享 KEY） */
+async function resolveGrowthAiModel(userId: number): Promise<{ baseUrl: string; apiKey: string; model: string } | null> {
+  const collectRes = await query(
+    `SELECT model_name, api_key_encrypted, base_url
+     FROM ai_model_config
+     WHERE user_id = $1 AND use_for_collect = TRUE
+       AND api_key_encrypted IS NOT NULL AND api_key_encrypted != ''
+       AND base_url IS NOT NULL AND base_url != ''
+     ORDER BY update_time DESC, id DESC LIMIT 1`,
+    [userId],
+  );
+  const row = collectRes.rows[0] || (await getDefaultModelConfig(userId));
+  if (!row?.api_key_encrypted || !row?.base_url || !row?.model_name) return null;
+  let apiKey = '';
+  try {
+    apiKey = decrypt(row.api_key_encrypted);
+  } catch {
+    apiKey = '';
+  }
+  if (!apiKey) return null;
+  return { baseUrl: row.base_url, apiKey, model: row.model_name };
+}
+
+/** 记录最近一次 AI 精判错误（供前端开关旁展示原因，便于用户发现模型欠费/KEY 失效，不阻断规则流程） */
+async function recordGrowthAiError(userId: number, message: string | null) {
+  const msg = message ? String(message).slice(0, 300) : null;
+  lastAiIntentErrorGlobal = msg || '';
+  try {
+    await query(
+      `INSERT INTO growth_user_setting (user_id, ai_intent_error, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET ai_intent_error = EXCLUDED.ai_intent_error, updated_at = NOW()`,
+      [userId, msg],
+    );
+  } catch {}
+}
+
+export function enqueueGrowthAiRefinement(userId: number, commentIds: number[]) {
+  const cleanIds = Array.from(new Set((commentIds || []).map((n) => Number(n)).filter((n) => n > 0)));
+  if (!cleanIds.length) return;
+  const q = aiRefineQueues.get(userId) || [];
+  for (const id of cleanIds) if (!q.includes(id)) q.push(id);
+  // 队列上限保护，防止堆积过多无效重试
+  aiRefineQueues.set(userId, q.slice(-300));
+  if (!aiRefineRunning.has(userId)) {
+    aiRefineRunning.add(userId);
+    setImmediate(() => {
+      drainGrowthAiRefinement(userId)
+        .catch((e: any) => console.warn('[GrowthAI] 精判队列执行异常:', e?.message || e))
+        .finally(() => aiRefineRunning.delete(userId));
+    });
+  }
+}
+
+async function drainGrowthAiRefinement(userId: number) {
+  // 单次连续最多处理 60 条，避免单用户持续刷屏独占 LLM 并发
+  let budget = 60;
+  while (budget > 0) {
+    const q = aiRefineQueues.get(userId) || [];
+    if (!q.length) break;
+    const batchIds = q.splice(0, Math.min(8, budget));
+    aiRefineQueues.set(userId, q);
+    budget -= batchIds.length;
+    try {
+      await runGrowthAiRefinementBatch(userId, batchIds);
+      await recordGrowthAiError(userId, null);
+    } catch (err: any) {
+      const msg = String(err?.message || err || 'AI 调用失败');
+      console.warn(`[GrowthAI] user=${userId} 本批精判失败（保留规则评分结果）: ${msg}`);
+      await recordGrowthAiError(userId, msg);
+      // 模型报错（如 402 欠费 / 401 鉴权）时清空当前剩余队列，避免反复重试打爆欠费接口；用户修好 KEY 后可手动补跑
+      if (/402|401|403|quota|balance|insufficient|欠费|余额|auth/i.test(msg)) {
+        aiRefineQueues.set(userId, []);
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 600));
+  }
+}
+
+async function runGrowthAiRefinementBatch(userId: number, commentIds: number[]) {
+  const modelCfg = await resolveGrowthAiModel(userId);
+  if (!modelCfg) {
+    throw new Error('未配置可用模型 KEY（可在「AI模型配置」中为采集单独勾选可用模型）');
+  }
+  const cRes = await query(
+    `SELECT c.id, c.content, c.author_name, c.source_keyword, c.video_title, c.matched_keywords, c.task_id,
+            COALESCE(c.account_id, t.account_id) AS eff_account_id, c.is_test,
+            t.auto_dm, t.require_confirm, t.needs, t.scope_industry, t.scope_region, t.agent_id
+     FROM growth_comment c
+     LEFT JOIN growth_comment_task t ON t.id = c.task_id
+     WHERE c.user_id = $1 AND c.id = ANY($2::bigint[])`,
+    [userId, commentIds],
+  );
+  if (!cRes.rows.length) return;
+  const rows = cRes.rows;
+  const ctxRow = rows[0];
+
+  // 业务员人设 + 企业知识库摘要（仅作背景理解，严禁直接照抄人设）
+  let agent: any = null;
+  if (ctxRow.eff_account_id) {
+    const agRes = await query(
+      `SELECT ga.name, ga.role, ga.intro, ga.limits, ga.style
+       FROM growth_agent ga JOIN platform_auth pa ON pa.growth_agent_id = ga.id WHERE pa.id = $1 LIMIT 1`,
+      [ctxRow.eff_account_id],
+    );
+    agent = agRes.rows[0] || null;
+  }
+  let knowledgeDigest = '';
+  try {
+    const ks = await getEnterpriseKnowledges(userId);
+    knowledgeDigest = JSON.stringify(ks || []).slice(0, 1800);
+  } catch {
+    knowledgeDigest = '';
+  }
+
+  const systemPrompt = [
+    '你是抖音获客线索意向分析与私信话术专家。请结合商家的行业、地区、目标需求与业务背景，逐条判断评论者的真实意向等级并生成首条私信开场白。',
+    '评级标准：',
+    '- A（score 75-100）：明确询价（多少钱/怎么收费/报价）、明确购买意向（怎么买/怎么合作/求带/要资料要联系方式）、强需求匹配。',
+    '- B（score 45-74）：真实咨询产品/服务功能、效果、适用场景、本地能否做等潜在需求问题，有兴趣但尚未明确询价。',
+    '- C（score 0-44）：纯表情/点赞夸赞/闲聊玩梗/同行广告或推销/与目标需求无关/薅羊毛非目标客户。',
+    '开场白（opening）撰写规则：',
+    '1. 仅当 level 为 A 或 B 时给出 opening（C 级填空字符串）。',
+    '2. 40~80 字，像真人业务员刷到评论后顺手发的第一句话，口语化、有温度、不油腻。',
+    '3. 必须自然呼应对方评论里的具体内容或痛点（例如对方问价格/问地区/问效果，就先接这句话），再一句话说明能帮什么，最后给一个低门槛的小问题或资料钩子（如「您主要是做家用还是门店用？」）。',
+    '4. 绝对不要出现手机号、微信号、「加微」「VX」「V信」、http/www 链接、绝对化广告词（最好、第一、国家级）。',
+    '5. 可参考业务员人设的语气与专业身份，但严禁把整段 intro 自我介绍机械复制进去。',
+    '只输出纯 JSON 数组（不要 markdown 代码块、不要任何解释文字）：[{"id":评论id数字,"score":85,"level":"A","summary":"20字以内真实需求概括","opening":"..."}]',
+  ].join('\n');
+
+  const userPrompt = [
+    `【目标行业】${ctxRow.scope_industry || '未限定'}`,
+    `【目标地区】${ctxRow.scope_region || '未限定'}`,
+    `【目标需求】${ctxRow.needs || '未填写'}`,
+    knowledgeDigest ? `【商家业务知识库摘要】${knowledgeDigest}` : '',
+    agent
+      ? `【负责业务员人设】姓名:${agent.name || ''}；角色:${agent.role || ''}；风格:${JSON.stringify(agent.style || '')}；介绍参考:${String(agent.intro || '').slice(0, 200)}；禁忌:${String(agent.limits || '').slice(0, 120)}`
+      : '',
+    '【待精判评论列表】',
+    JSON.stringify(rows.map((r) => ({
+      id: Number(r.id),
+      author_name: String(r.author_name || '').slice(0, 40),
+      content: String(r.content || '').slice(0, 300),
+      source_keyword: r.source_keyword || '',
+      video_title: String(r.video_title || '').slice(0, 60),
+    }))),
+  ].filter(Boolean).join('\n');
+
+  const result = await chatCompletion({
+    baseUrl: modelCfg.baseUrl,
+    apiKey: modelCfg.apiKey,
+    model: modelCfg.model,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    temperature: 0.4,
+    maxTokens: 1800,
+    timeout: 45000,
+  });
+
+  const items = parseJsonArrayLoose(result.content);
+  const byId = new Map<number, any>();
+  for (const it of items) {
+    const id = Number(it?.id);
+    if (id > 0) byId.set(id, it);
+  }
+
+  for (const row of rows) {
+    const it = byId.get(Number(row.id));
+    if (!it) continue; // 模型漏评的保留规则分，下批不强行重复扣费
+    let level: 'A' | 'B' | 'C' = it.level === 'A' ? 'A' : it.level === 'B' ? 'B' : it.level === 'C' ? 'C' : Number(it.score) >= 75 ? 'A' : Number(it.score) >= 45 ? 'B' : 'C';
+    let score = Math.max(0, Math.min(100, Math.round(Number(it.score) || 0)));
+    if (level === 'A') score = Math.max(75, score);
+    if (level === 'B') score = Math.max(45, Math.min(74, score));
+    if (level === 'C') score = Math.min(44, score);
+
+    const summary = String(it.summary || '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'AI 语义精判';
+    let opening = String(it.opening || '').replace(/^["'「]+|["'」]+$/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (opening && checkFirstDmCompliance(opening).risky) opening = ''; // AI 开场白本身若含联系方式/外链则弃用，走合规安全话术
+    if (level === 'C') opening = '';
+
+    const oldMatched: string[] = Array.isArray(row.matched_keywords) ? row.matched_keywords : [];
+    const matched = Array.from(new Set([...oldMatched.filter((m) => m !== 'AI精判'), 'AI精判'])).slice(0, 12);
+    await query(
+      `UPDATE growth_comment
+       SET intent_score = $1, intent_level = $2, demand_summary = $3, ai_opening = $4,
+           matched_keywords = $5::jsonb, ai_scored = TRUE, ai_scored_at = NOW()
+       WHERE id = $6 AND user_id = $7`,
+      [score, level, summary, opening || null, JSON.stringify(matched), row.id, userId],
+    );
+
+    // 联动未发出的自动私信草稿（不动 approved / sending / sent，绝不影响已批准或已发出消息）
+    if (level === 'C') {
+      const cancelled = await query(
+        `UPDATE growth_dm_task
+         SET status = 'cancelled', error_msg = 'AI 语义精判为低意向/非目标客户（C 级），已自动取消自动私信草稿', updated_at = NOW()
+         WHERE user_id = $1 AND comment_id = $2 AND status = 'pending_approval' AND source = 'auto'
+         RETURNING id`,
+        [userId, row.id],
+      );
+      if (cancelled.rows.length) {
+        await query(
+          `UPDATE growth_comment c SET status = 'new'
+           WHERE c.id = $1 AND c.user_id = $2 AND c.status = 'queued'
+             AND NOT EXISTS (SELECT 1 FROM growth_dm_task d WHERE d.comment_id = c.id AND d.status IN ('pending_approval','approved','sending'))`,
+          [row.id, userId],
+        );
+      }
+    } else {
+      const agentIntroRow = row.eff_account_id
+        ? (await query(`SELECT ga.intro FROM growth_agent ga JOIN platform_auth pa ON pa.growth_agent_id = ga.id WHERE pa.id = $1`, [row.eff_account_id])).rows[0]
+        : null;
+      const contentToUse = opening || buildFallbackOpening(row.content, summary, agentIntroRow?.intro || '');
+      const compliance = checkFirstDmCompliance(contentToUse);
+      const errMsg = compliance.risky ? `首条私信含${compliance.reasons.join('、')}，已拦截自动发送；请修改文案后批准` : null;
+      // 更新仍是 pending_approval 的自动草稿文案为 AI 精修版
+      await query(
+        `UPDATE growth_dm_task
+         SET content = $1, error_msg = COALESCE($2, error_msg), updated_at = NOW()
+         WHERE user_id = $3 AND comment_id = $4 AND status = 'pending_approval' AND source = 'auto'`,
+        [contentToUse, errMsg, userId, row.id],
+      );
+      // 规则分原是 C 未入队、但 AI 捞回 A/B 的评论，补走自动入队（遵守去重与日限额）
+      if (row.auto_dm !== false) {
+        const freshComment = (await query(
+          `SELECT id, author_name, author_profile_url, status, intent_level, content FROM growth_comment WHERE id = $1 AND user_id = $2`,
+          [row.id, userId],
+        )).rows[0];
+        if (freshComment) {
+          const client = await pool.connect();
+          try {
+            await maybeAutoQueueDm(
+              client,
+              userId,
+              {
+                auto_dm: row.auto_dm,
+                account_id: row.eff_account_id,
+                is_test: row.is_test,
+                require_confirm: row.require_confirm,
+                agent_id: row.agent_id,
+              },
+              freshComment,
+              { score, level, matched, summary, opening: contentToUse },
+              agentIntroRow?.intro || '',
+              opening || undefined,
+            );
+          } finally {
+            client.release();
+          }
+        }
+      }
+    }
+  }
+}
+
+/** 手动触发 AI 补精判（对最近未精判或指定的评论，立即入队后台执行） */
+export async function requestGrowthAiRefineNow(userId: number, input: { ids?: number[]; limit?: number; force?: boolean }) {
+  const modelCfg = await resolveGrowthAiModel(userId);
+  let ids: number[] = [];
+  if (Array.isArray(input.ids) && input.ids.length) {
+    const r = await query(`SELECT id FROM growth_comment WHERE user_id = $1 AND id = ANY($2::bigint[])`, [userId, input.ids.slice(0, 60)]);
+    ids = r.rows.map((x) => Number(x.id));
+  } else {
+    const limit = Math.max(1, Math.min(50, Number(input.limit) || 20));
+    const r = await query(
+      `SELECT id FROM growth_comment WHERE user_id = $1 ${input.force ? '' : 'AND COALESCE(ai_scored, FALSE) = FALSE'} ORDER BY id DESC LIMIT $2`,
+      [userId, limit],
+    );
+    ids = r.rows.map((x) => Number(x.id));
+  }
+  if (ids.length) {
+    await recordGrowthAiError(userId, null);
+    enqueueGrowthAiRefinement(userId, ids);
+  }
+  return { queued: ids.length, model_configured: Boolean(modelCfg), model: modelCfg?.model || null };
+}
+
 /* ---------------- 私信任务 ---------------- */
 
 export async function createDmTask(
@@ -2938,14 +3293,22 @@ export async function createDmTask(
   if (existing.rows[0]) return { task: existing.rows[0], existed: true };
 
   const scored = scoreGrowthComment(comment.content);
-  const content = String(input.content || scored.opening).trim();
   const accountId = input.account_id || comment.task_account_id || null;
+  const agentRow = accountId
+    ? (await query(`SELECT intro FROM growth_agent WHERE id = (SELECT growth_agent_id FROM platform_auth WHERE id = $1)`, [accountId])).rows[0]
+    : null;
+  const defaultOpening = comment.ai_opening || buildFallbackOpening(comment.content, scored.opening, agentRow?.intro || '');
+  const content = String(input.content || defaultOpening).trim();
+  const compliance = checkFirstDmCompliance(content);
+  const errorMsg = compliance.risky
+    ? `合规提醒：首条文案含${compliance.reasons.join('、')}，直接发送易触发平台风控，请修改后批准`
+    : null;
   const result = await query(
     `INSERT INTO growth_dm_task
-       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, is_test)
-     VALUES ($1,$2,$3,$4,'dy',$5,$6,'pending_approval',$7)
+       (user_id, comment_id, lead_name, lead_profile_url, platform, account_id, content, status, is_test, error_msg)
+     VALUES ($1,$2,$3,$4,'dy',$5,$6,'pending_approval',$7,$8)
      RETURNING *`,
-    [userId, commentId, comment.author_name || '抖音用户', comment.author_profile_url || '', accountId, content, isTest],
+    [userId, commentId, comment.author_name || '抖音用户', comment.author_profile_url || '', accountId, content, isTest, errorMsg],
   );
   await query(
     `UPDATE growth_comment SET status = 'queued' WHERE id = $1 AND user_id = $2`,
