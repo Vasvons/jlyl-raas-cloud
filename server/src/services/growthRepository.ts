@@ -3918,6 +3918,85 @@ export async function updateGrowthLead(
   return result.rows[0] || null;
 }
 
+/**
+ * 直接指定抖音用户主页链接新建首条私信任务（不依赖已有评论或对方先来信）
+ * 严格隔离：校验账号归属当前用户；测试模式下强制生成 is_test=true 的待确认草稿；
+ * 同人活动任务幂等更新内容（防重复建任务骚扰），首条联系方式/外链写入合规提醒。
+ */
+export async function createDirectDmTask(
+  userId: number,
+  input: { content: string; account_id: number; lead_profile_url: string; lead_name?: string },
+) {
+  const text = String(input.content || '').trim();
+  if (!text) return { error: '私信内容不能为空' as const };
+  const rawUrl = String(input.lead_profile_url || '').trim();
+  let profileUrl = '';
+  const m = rawUrl.match(/(?:https?:\/\/)?(?:www\.)?douyin\.com\/user\/([A-Za-z0-9_-]+)/);
+  if (m) profileUrl = `https://www.douyin.com/user/${m[1]}`;
+  else if (/^MS4w[A-Za-z0-9_-]+$/.test(rawUrl)) profileUrl = `https://www.douyin.com/user/${rawUrl}`;
+  if (!profileUrl) {
+    return { error: '请填写正确的对方抖音主页链接（形如 https://www.douyin.com/user/MS4w...）' as const };
+  }
+  const accId = Number(input.account_id);
+  const accRes = await query(
+    `SELECT id, account_name FROM platform_auth WHERE id = $1 AND user_id = $2::text AND platform_type = 'growth'`,
+    [accId, String(userId)],
+  );
+  if (!accRes.rows[0]) return { error: '发送账号不存在或不属于当前账号体系' as const };
+
+  const testCfg = await getGrowthTestMode(userId);
+  const isTest = testCfg.test_mode;
+  const compliance = checkFirstDmCompliance(text);
+  const errMsg = compliance.risky
+    ? `首条私信含${compliance.reasons.join('、')}，请修改文案确认无风控风险后再批准发送`
+    : null;
+  const nextStatus = isTest ? 'pending_approval' : 'pending_approval'; // 首条主动触达统一先经人工确认，审批通过后才进 Worker 队列
+
+  // 同人同测试归属的未完成任务：更新文案复用，避免重复发起
+  const existed = await query(
+    `SELECT id FROM growth_dm_task
+     WHERE user_id = $1 AND lead_profile_url = $2 AND status IN ('pending_approval', 'approved', 'sending')
+       AND COALESCE(is_test, FALSE) = $3
+     ORDER BY updated_at DESC, id DESC LIMIT 1`,
+    [userId, profileUrl, isTest],
+  );
+  if (existed.rows[0]) {
+    const cur = existed.rows[0];
+    // 已有未完成任务的原地更新内容与账号，避免堆积重复任务
+    const row = await query(
+      `UPDATE growth_dm_task
+       SET content = $2, account_id = $3, error_msg = $4, updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [cur.id, text, accId, errMsg],
+    );
+    return { task: row.rows[0], existed: true };
+  }
+
+  // 最近 3 天已给同一用户发过首条私信则拦截，防骚扰
+  const recentSent = await query(
+    `SELECT 1 FROM growth_dm_task
+     WHERE user_id = $1 AND lead_profile_url = $2 AND status = 'sent'
+       AND sent_at > NOW() - INTERVAL '3 days' LIMIT 1`,
+    [userId, profileUrl],
+  );
+  if (recentSent.rows[0]) {
+    return { error: '近 3 天内已向该用户发送过私信，为避免骚扰暂不重复发送（如需继续沟通请在会话中回复）' as const };
+  }
+
+  const agentRow = await query(`SELECT growth_agent_id FROM platform_auth WHERE id = $1`, [accId]);
+  const res = await query(
+    `INSERT INTO growth_dm_task
+       (user_id, lead_name, lead_profile_url, platform, account_id, content, status, source, agent_id, is_test, error_msg)
+     VALUES ($1,$2,$3,'dy',$4,$5,$6,'manual',$7,$8,$9)
+     RETURNING *`,
+    [
+      userId, String(input.lead_name || '抖音用户').slice(0, 128), profileUrl, accId, text,
+      nextStatus, agentRow.rows[0]?.growth_agent_id || null, isTest, errMsg,
+    ],
+  );
+  return { task: res.rows[0], existed: false };
+}
+
 /** 人工在「私信与线索」里回复：生成 approved 私信任务，由 Worker 发送 */
 export async function createLeadReplyTask(userId: number, leadId: number, content: string) {
   const text = String(content || '').trim();

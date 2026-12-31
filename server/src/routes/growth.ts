@@ -24,6 +24,7 @@ import {
   completeCommentTask,
   listComments,
   createDmTask,
+  createDirectDmTask,
   listDmTasks,
   approveDmTask,
   cancelDmTask,
@@ -805,6 +806,23 @@ router.get('/dm-tasks', async (req, res) => {
 router.get('/dm-stats', async (req, res) => {
   try {
     res.json({ code: 200, data: await getDmStats(getUserId(req)) });
+  } catch (err: any) {
+    fail(res, err.message, 500);
+  }
+});
+
+router.post('/dm-tasks', async (req, res) => {
+  try {
+    const { content, account_id, lead_profile_url, lead_name } = req.body || {};
+    if (!account_id) return fail(res, '请选择发送账号');
+    const result = await createDirectDmTask(getUserId(req), {
+      content: String(content || ''),
+      account_id: Number(account_id),
+      lead_profile_url: String(lead_profile_url || ''),
+      lead_name: lead_name ? String(lead_name) : undefined,
+    });
+    if ('error' in result) return fail(res, String(result.error || '创建私信任务失败'));
+    res.json({ code: 200, data: result });
   } catch (err: any) {
     fail(res, err.message, 500);
   }
