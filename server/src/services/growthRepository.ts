@@ -3619,7 +3619,8 @@ export async function completeDmTask(
 ) {
   const result = await query(
     `UPDATE growth_dm_task
-     SET status = $3, error_msg = $4, sent_at = CASE WHEN $3 = 'sent' THEN NOW() ELSE sent_at END, updated_at = NOW()
+     SET status = $3::varchar, error_msg = $4::text,
+         sent_at = CASE WHEN $3::text = 'sent' THEN NOW() ELSE sent_at END, updated_at = NOW()
      WHERE id = $1 AND user_id = $2
      RETURNING *`,
     [taskId, userId, payload.status, payload.error_msg || null],
