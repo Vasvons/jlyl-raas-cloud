@@ -155,12 +155,27 @@ export interface GrowthScopeContext {
   needs?: string;
   /** 评论 IP 属地（省级，如「四川」） */
   ipRegion?: string;
-  /** 视频标题、来源搜索词等上下文 */
+  /** 视频标题上下文（不拼搜索词，避免搜索词本身含地区/行业词造成自证命中） */
   extraContext?: string;
 }
 
 const SCOPE_REGION_IGNORE = new Set(['', '全国', '其他', '不限', '全国范围']);
 const SCOPE_INDUSTRY_IGNORE = new Set(['', '其他', '不限', '通用']);
+
+/** 省份常见地级市别名：评论与视频标题常写「成都/绵阳」而不写省名「四川」 */
+const SCOPE_REGION_CITY_ALIASES: Record<string, string[]> = {
+  四川: ['成都', '绵阳', '德阳', '宜宾', '南充', '泸州', '乐山', '达州', '自贡'],
+  广东: ['广州', '深圳', '东莞', '佛山', '中山', '珠海', '惠州', '汕头'],
+  江苏: ['南京', '苏州', '无锡', '常州', '南通', '徐州', '扬州'],
+  浙江: ['杭州', '宁波', '温州', '嘉兴', '绍兴', '金华', '台州'],
+  山东: ['济南', '青岛', '烟台', '潍坊', '临沂', '淄博'],
+  河南: ['郑州', '洛阳', '开封', '新乡', '南阳', '许昌'],
+  湖北: ['武汉', '宜昌', '襄阳', '荆州', '十堰'],
+  湖南: ['长沙', '株洲', '湘潭', '衡阳', '岳阳', '常德'],
+  河北: ['石家庄', '唐山', '保定', '邯郸', '廊坊', '沧州'],
+  福建: ['福州', '厦门', '泉州', '漳州', '莆田'],
+  安徽: ['合肥', '芜湖', '蚌埠', '阜阳', '安庆'],
+};
 
 /** 常见需求词库：把「团购套餐」「加盟代理」这类连写描述拆成能命中评论的短词 */
 const NEED_LEXICON = [
@@ -238,12 +253,14 @@ export function scoreGrowthComment(content: string, scope?: GrowthScopeContext):
     matched.push('需求匹配');
   }
 
-  // 地区命中：评论 IP 属地（省级）或正文/视频标题含地区词，+10（只加一次）
+  // 地区命中：评论 IP 属地（省级）或正文/视频标题含省名/同省主要城市名，+10（只加一次）
   const region = String(scope?.region || '').trim();
   if (!SCOPE_REGION_IGNORE.has(region)) {
     const ip = String(scope?.ipRegion || '').trim();
-    const ipHit = Boolean(ip) && (ip.includes(region) || region.includes(ip));
-    if (ipHit || text.includes(region) || extra.includes(region)) {
+    const tokens = [region, ...(SCOPE_REGION_CITY_ALIASES[region] || [])];
+    const ipHit = Boolean(ip) && tokens.some((t) => ip.includes(t));
+    const textHit = tokens.some((t) => text.includes(t) || extra.includes(t));
+    if (ipHit || textHit) {
       score += 10;
       matched.push('地区匹配');
     }
@@ -2712,7 +2729,7 @@ export async function completeCommentTask(
           region: task.scope_region,
           needs: task.needs,
           ipRegion: item.region,
-          extraContext: `${item.video_title || ''} ${item.source_keyword || ''}`,
+          extraContext: String(item.video_title || ''),
         });
         if (scored.score < minScore) continue;
         const contact = extractContactInfo(content);
