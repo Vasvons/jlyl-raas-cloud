@@ -139,9 +139,10 @@ export const GROWTH_ACTION_DEFS: GrowthActionDef[] = [
 ];
 
 const INTENT_RULES: Array<{ tag: string; words: string[]; weight: number }> = [
-  { tag: '价格', words: ['多少钱', '价格', '报价', '费用', '怎么卖', '贵不贵'], weight: 30 },
-  { tag: '购买', words: ['怎么买', '求链接', '购买', '下单', '在哪买', '哪里买'], weight: 30 },
+  { tag: '价格', words: ['多少钱', '价格', '报价', '费用', '怎么卖', '贵不贵', '多少米', '咋卖'], weight: 30 },
+  { tag: '购买/团购', words: ['怎么买', '求链接', '购买', '下单', '在哪买', '哪里买', '团购', '套餐', '券儿', '代金券', '优惠券'], weight: 30 },
   { tag: '联系方式', words: ['微信', '电话', '联系', '私信', '加你', '怎么联系'], weight: 20 },
+  { tag: '位置/预约', words: ['地址', '怎么去', '营业时间', '预约', '排队'], weight: 15 },
   { tag: '上门', words: ['上门', '到店', '看现场', '勘测', '安装', '来厂'], weight: 20 },
   { tag: '企业场景', words: ['工厂', '厂区', '车间', '公司', '企业', '批量', '两套', '几套', '工程'], weight: 15 },
   { tag: '对比/售后', words: ['对比', '哪个好', '耐用', '售后', '质保', '维护', '滤芯', '更换'], weight: 10 },
@@ -158,7 +159,7 @@ export function scoreGrowthComment(content: string): GrowthCommentScore {
     }
   }
   score = Math.min(100, score);
-  const level: 'A' | 'B' | 'C' = score >= 80 ? 'A' : score >= 60 ? 'B' : 'C';
+  const level: 'A' | 'B' | 'C' = score >= 60 ? 'A' : score >= 30 ? 'B' : 'C';
   const summary = matched.length
     ? `命中 ${matched.join(' / ')}；${level === 'A' ? '高意向，建议优先触达' : level === 'B' ? '有明确需求，可先建立信任' : '意向较弱，可低频养客'}`
     : '未命中明确需求词，建议人工复核';
@@ -2620,6 +2621,7 @@ export async function completeCommentTask(
            DO UPDATE SET
              task_id = EXCLUDED.task_id,
              account_id = COALESCE(growth_comment.account_id, EXCLUDED.account_id),
+             author_name = CASE WHEN EXCLUDED.author_name <> '抖音用户' THEN EXCLUDED.author_name ELSE growth_comment.author_name END,
              video_url = EXCLUDED.video_url,
              video_title = EXCLUDED.video_title,
              source_keyword = EXCLUDED.source_keyword,
