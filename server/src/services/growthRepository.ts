@@ -148,8 +148,56 @@ const INTENT_RULES: Array<{ tag: string; words: string[]; weight: number }> = [
   { tag: '对比/售后', words: ['对比', '哪个好', '耐用', '售后', '质保', '维护', '滤芯', '更换'], weight: 10 },
 ];
 
-export function scoreGrowthComment(content: string): GrowthCommentScore {
+/** 评论截流范围条件：行业 / 地区 / 需求描述（只做加分加权，不做硬过滤丢弃） */
+export interface GrowthScopeContext {
+  industry?: string;
+  region?: string;
+  needs?: string;
+  /** 评论 IP 属地（省级，如「四川」） */
+  ipRegion?: string;
+  /** 视频标题、来源搜索词等上下文 */
+  extraContext?: string;
+}
+
+const SCOPE_REGION_IGNORE = new Set(['', '全国', '其他', '不限', '全国范围']);
+const SCOPE_INDUSTRY_IGNORE = new Set(['', '其他', '不限', '通用']);
+
+/** 常见需求词库：把「团购套餐」「加盟代理」这类连写描述拆成能命中评论的短词 */
+const NEED_LEXICON = [
+  '团购', '套餐', '价格', '报价', '多少钱', '费用', '优惠', '加盟', '代理', '批发', '定制',
+  '厂家', '工厂', '直销', '直供', '采购', '进货', '设备', '安装', '维修', '售后', '上门', '预约',
+  '地址', '电话', '微信', '联系方式', '链接', '购买', '下单', '预订', '包间', '外卖', '配送',
+  '招商', '合作', '代工', '贴牌', '预算', '案例', '样品', '试用', '效果图', '尺寸', '型号', '规格',
+];
+
+/** 从需求描述提取有效需求关键词（去虚词 + 词库拆词，最多 8 个） */
+export function extractScopeNeedWords(needs: string): string[] {
+  const raw = String(needs || '').trim();
+  if (!raw) return [];
+  const result: string[] = [];
+  const push = (w: string) => {
+    const clean = w.trim();
+    if (clean.length < 2 || clean.length > 12 || result.includes(clean)) return;
+    result.push(clean);
+  };
+  for (const w of NEED_LEXICON) {
+    if (raw.includes(w)) push(w);
+  }
+  const cleaned = raw.replace(
+    /想要了解|想要|需要|想了解|了解|咨询一下|咨询|请问|有没有|一下|相关|方面|怎么|如何/g,
+    ' ',
+  );
+  for (const seg of cleaned.split(/[\s,，、;；。！？!?/|·:：()（）\[\]【】"'“”‘’]+/)) {
+    const w = seg.replace(/^(想找|想|求购|求|找|的)+/, '').replace(/(的|了|吗|呢|吧|人群|客户|用户|需求)+$/, '');
+    if (/[一-龥a-zA-Z0-9]/.test(w)) push(w);
+    if (result.length >= 8) break;
+  }
+  return result.slice(0, 8);
+}
+
+export function scoreGrowthComment(content: string, scope?: GrowthScopeContext): GrowthCommentScore {
   const text = String(content || '');
+  const extra = String(scope?.extraContext || '');
   let score = 0;
   const matched: string[] = [];
   for (const rule of INTENT_RULES) {
@@ -158,13 +206,42 @@ export function scoreGrowthComment(content: string): GrowthCommentScore {
       matched.push(rule.tag);
     }
   }
+
+  // 需求描述命中：每个有效需求词 +15（最多计 3 个，最高 +45），标签只记一次
+  const needWords = extractScopeNeedWords(scope?.needs || '');
+  const hitNeeds = needWords.filter((w) => text.includes(w));
+  if (hitNeeds.length > 0) {
+    score += Math.min(hitNeeds.length, 3) * 15;
+    matched.push('需求匹配');
+  }
+
+  // 地区命中：评论 IP 属地（省级）或正文/视频标题含地区词，+10（只加一次）
+  const region = String(scope?.region || '').trim();
+  if (!SCOPE_REGION_IGNORE.has(region)) {
+    const ip = String(scope?.ipRegion || '').trim();
+    const ipHit = Boolean(ip) && (ip.includes(region) || region.includes(ip));
+    if (ipHit || text.includes(region) || extra.includes(region)) {
+      score += 10;
+      matched.push('地区匹配');
+    }
+  }
+
+  // 具体行业命中：非「其他/不限/通用」的行业词出现在评论或上下文，+10（只加一次）
+  const industry = String(scope?.industry || '').trim();
+  if (!SCOPE_INDUSTRY_IGNORE.has(industry) && (text.includes(industry) || extra.includes(industry))) {
+    score += 10;
+    matched.push('行业匹配');
+  }
+
   score = Math.min(100, score);
   const level: 'A' | 'B' | 'C' = score >= 60 ? 'A' : score >= 30 ? 'B' : 'C';
   const summary = matched.length
-    ? `命中 ${matched.join(' / ')}；${level === 'A' ? '高意向，建议优先触达' : level === 'B' ? '有明确需求，可先建立信任' : '意向较弱，可低频养客'}`
+    ? `命中 ${matched.join(' / ')}${hitNeeds.length ? `（需求词：${hitNeeds.slice(0, 3).join('、')}）` : ''}；${level === 'A' ? '高意向，建议优先触达' : level === 'B' ? '有明确需求，可先建立信任' : '意向较弱，可低频养客'}`
     : '未命中明确需求词，建议人工复核';
   const opening = matched.length
-    ? `看到你在评论区问「${matched[0]}」，我们工厂直供、支持实地验厂。方便说下使用场景和大概人数吗？我先给你算个方案。`
+    ? INTENT_RULES.some((r) => r.tag === matched[0])
+      ? `看到你在评论区问「${matched[0]}」，我们工厂直供、支持实地验厂。方便说下使用场景和大概人数吗？我先给你算个方案。`
+      : '看到你在评论区的留言，感觉正好符合你的需求，方便说下具体情况吗？我先给你介绍下方案。'
     : '看到你在评论区留言，我们这边有相关的产品资料和案例，需要的话我发你参考。';
   return { score, level, matched, summary, opening };
 }
@@ -2607,7 +2684,13 @@ export async function completeCommentTask(
         if (includeWords.length > 0 && !includeWords.some((w) => content.includes(w))) continue;
         if (blacklist.hit({ profileUrl: item.author_profile_url, name: item.author_name, text: content })) continue;
         const key = makeCommentKey(item);
-        const scored = scoreGrowthComment(content);
+        const scored = scoreGrowthComment(content, {
+          industry: task.scope_industry,
+          region: task.scope_region,
+          needs: task.needs,
+          ipRegion: item.region,
+          extraContext: `${item.video_title || ''} ${item.source_keyword || ''}`,
+        });
         if (scored.score < minScore) continue;
         const contact = extractContactInfo(content);
         const result = await client.query(
