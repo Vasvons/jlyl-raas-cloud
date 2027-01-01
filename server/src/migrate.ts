@@ -4757,6 +4757,7 @@ export async function migrate() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_comprehensive_plan_type ON growth_comprehensive_task(user_id, plan_type)`);
     await client.query(`ALTER TABLE growth_agent ADD COLUMN IF NOT EXISTS business_card_id INTEGER`);
     await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS company_profile JSONB`);
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS auto_chat_daily_limit INTEGER NOT NULL DEFAULT 8`);
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

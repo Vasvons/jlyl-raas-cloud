@@ -6,6 +6,7 @@
 import { Router, Request, Response } from 'express';
 import express from 'express';
 import { authMiddleware } from '../auth';
+import { query } from '../db';
 import {
   listGrowthAccounts,
   getGrowthAccountStorageState,
@@ -13,6 +14,7 @@ import {
   setGrowthTestMode,
   requestGrowthAiRefineNow,
   getGrowthIntentRuleConfig,
+  evaluateLeadReplySafety,
   saveGrowthIntentRuleConfig,
   testGrowthIntentRules,
   clearGrowthTestData,
@@ -1483,31 +1485,47 @@ router.put('/watch-states/:accountId', async (req, res) => {
 /* ---------------- 值守：AI 简单问题自动回复 ---------------- */
 
 interface LeadReplyDecision {
-  mode: 'reply' | 'handoff' | 'error';
+  mode: 'reply' | 'skip' | 'error';
   reply: string;
   reason: string;
 }
+
+const SAFE_FALLBACK_REPLY = '收到您的咨询了，具体细节我让我们专业顾问给您细讲更准确，您方便留个手机号吗？稍后给您回电详细介绍～';
 
 async function decideLeadReply(
   userId: number,
   lead: any,
   recentMessages: Array<{ direction: string; content: string }>,
 ): Promise<LeadReplyDecision> {
-  const [config, companyProfile] = await Promise.all([
+  // 0) 客户最新消息已主动发来手机号：0 Token 本地即时确认，不再索要、不转人工锁定
+  const lastInbound = [...recentMessages].reverse().find((m) => m.direction !== 'out');
+  const lastText = String(lastInbound?.content || '');
+  const phoneInMsg = lastText.match(/1[3-9]\d{9}/);
+  if (phoneInMsg) {
+    return {
+      mode: 'reply',
+      reply: '收到您的手机号了！我这就转给我们专业顾问，稍后给您回电发送详细方案和报价，请留意接听～',
+      reason: '客户已主动留手机号，本地即时确认收讫',
+    };
+  }
+
+  const [config, companyProfile, intentCfg] = await Promise.all([
     getDefaultModelConfig(userId),
     getCompanyProfile(userId),
+    getGrowthIntentRuleConfig(userId),
   ]);
-  // 模型未配置/欠费/网络异常属于「系统侧不可用」，绝不能当成客户复杂问题把 stage 锁成 human
+  if (Number(intentCfg.auto_chat_daily_limit) === 0) {
+    return { mode: 'skip', reply: '', reason: '安全留资自动聊天已被配置关闭（上限为0）' };
+  }
+
   if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
-    return { mode: 'error', reply: '', reason: '未配置可用 AI 模型（跳过本轮自动回复，不转人工锁定）' };
+    return { mode: 'error', reply: '', reason: '未配置可用 AI 模型（跳过本轮自动回复，不锁人工）' };
   }
   let apiKey = '';
   try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }
-  if (!apiKey) return { mode: 'error', reply: '', reason: 'AI KEY 无效（跳过本轮自动回复，不转人工锁定）' };
+  if (!apiKey) return { mode: 'error', reply: '', reason: 'AI KEY 无效（跳过本轮自动回复，不锁人工）' };
 
-  // 账号归属业务员时，回复必须符合该业务员的人设与话术风格
   const agent = lead.account_id ? await getGrowthAgentForAccount(userId, lead.account_id) : null;
-  // 精准业务身份：优先只读该业务员绑定的「业务卡片」知识，杜绝多业务混拼串台；bind_knowledge 开关现在也真实生效
   let bizCard: any = null;
   if (agent?.business_card_id) {
     try { bizCard = await getBusinessCard(userId, Number(agent.business_card_id)); } catch { bizCard = null; }
@@ -1522,7 +1540,6 @@ async function decideLeadReply(
     ? [
         `业务员人设：${agent.name}${agent.role ? `（${agent.role}）` : ''}`,
         agentStyles ? `沟通风格：${agentStyles}` : '',
-        agent?.intro ? `自我介绍参考：${agent.intro}` : '',
         agent?.limits ? `能力边界与红线：${agent.limits}` : '',
         '回复必须符合以上人设与风格，不要冒充其他人。',
       ]
@@ -1534,13 +1551,15 @@ async function decideLeadReply(
   const legacyDigest = !bizCard && legacyKnowledge.length ? buildKnowledgeDigest(legacyKnowledge) : '';
   const digest = [bizDigest, legacyDigest ? `补充企业通用资料（仅作背景参考）：\n${legacyDigest}` : ''].filter(Boolean).join('\n\n') || '（尚未配置业务卡片知识，回答时保持通用礼貌，不编造具体参数）';
   const system = [
-    bizCard ? `你是企业抖音私信客服，当前只代表【${bizCard.name}】这一项业务跟进客户咨询。` : '你是企业抖音私信客服，负责评论区截流后的私信跟进。',
-    '任务：判断对方最新消息是否属于「简单问题」并给出回复；复杂问题必须转人工。',
-    '简单问题：产品有无、规格型号、库存、发货、地址、营业时间、价格区间、案例资料、怎么购买等可直接回答的问题。',
-    '复杂问题（转人工）：砍价议价、投诉售后、定制方案、合同发票、要求加微信/留电话、要求上门、情绪激烈、与业务无关。',
-    '自动回复要求：口语化、简短（不超过 80 字）、不承诺具体价格、不出现微信/手机号/二维码/转账等敏感词，最多反问一个问题。',
+    '你是企业抖音私信客服，当前采用「安全留资版全自动聊天」模式：由你持续自主聊天跟进，目标是把有意向的客户引导到「留下手机号」，后续由专业顾问电话跟进成交。',
+    '核心规则：',
+    '1. 简单问题（产品有无、规格型号、价格区间、案例资料、发货安装、售后政策、合作方式等）直接简短回答，并在合适时机自然邀请客户留下手机号（例如：“您方便留个手机号吗？我让专业顾问把详细方案和报价单发给您”）。',
+    '2. 复杂问题（砍价议价、定制方案、合同发票、上门看现场、要求加微信/留电话以外渠道等）**绝不直接终止或拒绝回答**：先用一句话得体解释/安抚（如“具体定制方案要结合现场情况核算才准”），再顺势邀请对方留手机号让顾问详谈。',
+    '3. 联系方式安全红线：绝不主动发送我方微信号、手机号、二维码或任何链接；绝不说“加我微信/加V/扫码”；绝不向对方索要微信号（平台判导流），只邀请对方留「手机号 / 电话」。注意：可以说“手机号”“电话”“留个手机号吗”这些词，这是允许的！',
+    '4. 不编造精确报价（可参考业务资料中的区间）、不承诺无法兑现的效果；回复口语化、简短（60~95字以内），最多反问1个问题，不要每句话都机械重复同一句要电话话术。',
+    '5. 仅当对方是纯广告推销、同行拉客、恶意辱骂刷屏等与业务完全无关的信息时，返回 mode="skip"（即便 skip 也不会把客户锁成人工）。',
     agentPersona,
-    '只输出 JSON，不要解释：{"mode":"reply|handoff","reply":"","reason":""}',
+    '只输出 JSON，不要解释：{"mode":"reply|skip","reply":"","reason":""}',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1568,24 +1587,26 @@ async function decideLeadReply(
         { role: 'system', content: system },
         { role: 'user', content: user },
       ],
-      temperature: 0.4,
+      temperature: 0.45,
       maxTokens: 500,
-      timeout: 25000,
+      timeout: 20000,
     });
     const parsed = extractJson(result.content || '');
-    if (!parsed) return { mode: 'error', reply: '', reason: 'AI 输出无法解析（跳过本轮，不转人工锁定）' };
-    const mode: 'reply' | 'handoff' = parsed.mode === 'reply' ? 'reply' : 'handoff';
-    let reply = String(parsed.reply || '').trim();
-    if (mode === 'reply') {
-      if (!reply) return { mode: 'handoff', reply: '', reason: 'AI 回复为空' };
-      if (/微信|手机号|二维码|转账|支付宝|银行卡/.test(reply)) {
-        return { mode: 'handoff', reply: '', reason: 'AI 回复含敏感联系方式，已转人工' };
-      }
-      reply = reply.slice(0, 120);
+    if (!parsed) return { mode: 'error', reply: '', reason: 'AI 输出无法解析（跳过本轮，不锁人工）' };
+    if (parsed.mode === 'skip') {
+      return { mode: 'skip', reply: '', reason: `AI 判断非业务有效信息（跳过，不锁人工）：${String(parsed.reason || '').slice(0, 80)}` };
     }
-    return { mode, reply, reason: String(parsed.reason || '') };
+    let reply = String(parsed.reply || '').trim();
+    if (!reply) {
+      return { mode: 'reply', reply: SAFE_FALLBACK_REPLY, reason: 'AI 回复为空，已使用安全留资兜底话术' };
+    }
+    const safety = evaluateLeadReplySafety(reply);
+    if (!safety.safe) {
+      return { mode: 'reply', reply: SAFE_FALLBACK_REPLY, reason: `原AI回复命中安全红线（${safety.reason}），已自动替换为安全留资话术` };
+    }
+    return { mode: 'reply', reply: reply.slice(0, 140), reason: String(parsed.reason || '安全留资自动回复').slice(0, 120) };
   } catch (err: any) {
-    return { mode: 'error', reply: '', reason: `AI 调用失败：${err.message}（跳过本轮，不转人工锁定）` };
+    return { mode: 'error', reply: '', reason: `AI 调用失败：${err.message}（跳过本轮，不锁人工）` };
   }
 }
 
@@ -1607,27 +1628,51 @@ router.post('/worker/watch/:accountId/inbound', async (req, res) => {
     const result = await reportWatchInbound(userId, accountId, conversations || []);
     if ('error' in result) return fail(res, String(result.error || '上报失败'), 404);
 
-    // 简单问题 AI 自动回：生成 approved 私信任务，由 Worker 复用发送链路发出
+    // 安全留资版全自动聊天：不再要求 newInbound>0（防积压漏回），候选按最近来信优先，并发判定
+    const intentCfg = await getGrowthIntentRuleConfig(userId);
+    const chatDailyLimit = Number(intentCfg.auto_chat_daily_limit ?? 8);
     const candidates = (result.leads || [])
-      .filter((i) => i.newInbound > 0 && i.needsReply && i.lead?.auto_reply && i.lead.stage !== 'human')
-      .slice(0, 3);
-    // 并行判定，避免 3 次串行 AI 调用超过网关超时
-    const judged = await Promise.all(
-      candidates.map((i) => decideLeadReply(userId, i.lead, i.recentMessages || [])),
-    );
+      .filter((i) => i.needsReply && i.lead?.auto_reply !== false && i.lead.stage !== 'human')
+      .sort((a, b) => new Date(b.lead.last_inbound_at || 0).getTime() - new Date(a.lead.last_inbound_at || 0).getTime())
+      .slice(0, 8);
+    const judged = chatDailyLimit > 0
+      ? await Promise.all(candidates.map((i) => decideLeadReply(userId, i.lead, i.recentMessages || [])))
+      : candidates.map(() => ({ mode: 'skip' as const, reply: '', reason: '安全留资自动聊天已关闭' }));
     let autoReplied = 0;
     const decisions: Array<{ leadId: number; mode: string; reason: string }> = [];
     for (let i = 0; i < candidates.length; i += 1) {
       const lead = candidates[i].lead;
       const decision = judged[i];
-      decisions.push({ leadId: lead.id, mode: decision.mode, reason: decision.reason });
-      if (decision.mode === 'reply') {
-        const created = await createLeadReplyTask(userId, lead.id, decision.reply);
-        if ('task' in created && created.task.status === 'approved') autoReplied += 1;
-      } else if (decision.mode === 'handoff') {
-        await updateGrowthLead(userId, lead.id, { stage: 'human' });
+      if (decision.mode === 'skip') {
+        decisions.push({ leadId: lead.id, mode: 'skip', reason: decision.reason });
+        continue;
       }
-      // decision.mode === 'error'（模型欠费/超时/解析异常）：不改 stage，保持线索可被后续自动回复
+      if (decision.mode === 'error') {
+        decisions.push({ leadId: lead.id, mode: 'error', reason: decision.reason });
+        continue;
+      }
+      // 单客户24小时自动聊天上限（防骚扰刷屏）：达上限本轮暂停，绝不锁死 stage='human'
+      if (chatDailyLimit > 0) {
+        const cnt = await query(
+          `SELECT COUNT(*)::int AS c FROM growth_dm_task
+           WHERE user_id = $1 AND lead_id = $2 AND source = 'reply'
+             AND status IN ('pending_approval', 'approved', 'sending', 'sent')
+             AND created_at >= (CURRENT_TIMESTAMP - INTERVAL '24 hours')`,
+          [userId, lead.id],
+        );
+        if (Number(cnt.rows[0]?.c || 0) >= chatDailyLimit) {
+          decisions.push({ leadId: lead.id, mode: 'skip', reason: `已达该客户近24小时自动聊天上限（${chatDailyLimit}条），暂停打扰（不锁人工）` });
+          continue;
+        }
+      }
+      const created = await createLeadReplyTask(userId, lead.id, decision.reply);
+      if ('task' in created && created.task) {
+        decisions.push({ leadId: lead.id, mode: 'reply', reason: `${decision.reason}${(created as any).existed ? '（合并更新未发任务）' : ''}` });
+        if (!(created as any).existed || created.task.status === 'approved') autoReplied += 1;
+      } else {
+        decisions.push({ leadId: lead.id, mode: 'error', reason: `创建回复任务失败：${(created as any).error || '未知原因'}` });
+      }
+      // 任何 AI 判定（含 skip / error / 复杂问题）均不再自动写入 stage='human'，保留老板手动接管入口
     }
     res.json({
       code: 200,

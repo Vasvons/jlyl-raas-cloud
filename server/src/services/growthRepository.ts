@@ -279,8 +279,34 @@ export function scoreGrowthComment(
 }
 
 /** 读取用户自定义意向例句库与自动私信最低意向等级 */
+export function normalizeAutoChatDailyLimit(raw: any): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 8;
+  return Math.min(50, Math.floor(n));
+}
+
+/**
+ * 安全留资版出站拦截（只拦「我方主动发联系方式/导流外链」，放开「请对方留手机号/电话」）：
+ * - 拦截：11位手机号数字、微信号ID（如 vx:xxx / 微信：xxx）、加微信/扫码/二维码引导、URL链接、转账/银行卡
+ * - 放行：「手机号」「电话」「联系方式」「留个电话」「留个手机号」等邀请对方留资词汇
+ */
+export function evaluateLeadReplySafety(rawText: string): { safe: boolean; reason: string } {
+  const text = String(rawText || '').trim();
+  if (!text) return { safe: false, reason: '回复为空' };
+  if (/1[3-9]\d{9}/.test(text)) return { safe: false, reason: '回复中直接包含手机号数字（疑似我方号码外发）' };
+  if (/(?:微信|微\s*信|vx|wx|wechat)\s*(?:号|账号|：|:)?\s*[a-zA-Z][a-zA-Z0-9_-]{4,}/i.test(text)) {
+    return { safe: false, reason: '回复中直接给出了微信号ID' };
+  }
+  if (/加微|加我微信|加微信|加个微|扫码|二维码|群聊|公众号/i.test(text)) {
+    return { safe: false, reason: '回复含主动引导加微信/扫码等站外导流词' };
+  }
+  if (/https?:\/\/|www\./i.test(text)) return { safe: false, reason: '回复含外部链接' };
+  if (/转账|支付宝|银行卡|付款码|红包/i.test(text)) return { safe: false, reason: '回复含转账收款敏感词' };
+  return { safe: true, reason: '' };
+}
+
 export async function getGrowthIntentRuleConfig(userId: number) {
-  const r = await query(`SELECT auto_dm_min_level, custom_high_examples, custom_negative_examples, lead_retention_months FROM growth_user_setting WHERE user_id = $1`, [userId]);
+  const r = await query(`SELECT auto_dm_min_level, custom_high_examples, custom_negative_examples, lead_retention_months, auto_chat_daily_limit FROM growth_user_setting WHERE user_id = $1`, [userId]);
   const row = r.rows[0] || {};
   const customHigh = Array.isArray(row.custom_high_examples) ? row.custom_high_examples : [];
   const customNegative = Array.isArray(row.custom_negative_examples) ? row.custom_negative_examples : [];
@@ -290,6 +316,7 @@ export async function getGrowthIntentRuleConfig(userId: number) {
     custom_high_examples: customHigh,
     custom_negative_examples: customNegative,
     lead_retention_months: normalizeLeadRetentionMonths(row.lead_retention_months),
+    auto_chat_daily_limit: normalizeAutoChatDailyLimit(row.auto_chat_daily_limit),
     preview_high: generalLib.high.slice(0, 36),
     preview_negative: generalLib.negative.slice(0, 24),
   };
@@ -312,6 +339,7 @@ export async function saveGrowthIntentRuleConfig(
     custom_high_examples?: string[];
     custom_negative_examples?: string[];
     lead_retention_months?: number;
+    auto_chat_daily_limit?: number;
   },
 ) {
   const cur = await getGrowthIntentRuleConfig(userId);
@@ -323,16 +351,18 @@ export async function saveGrowthIntentRuleConfig(
   const high = cleanList(input.custom_high_examples, cur.custom_high_examples);
   const neg = cleanList(input.custom_negative_examples, cur.custom_negative_examples);
   const retention = input.lead_retention_months !== undefined ? normalizeLeadRetentionMonths(input.lead_retention_months) : cur.lead_retention_months;
+  const chatLimit = input.auto_chat_daily_limit !== undefined ? normalizeAutoChatDailyLimit(input.auto_chat_daily_limit) : cur.auto_chat_daily_limit;
   await query(
-    `INSERT INTO growth_user_setting (user_id, auto_dm_min_level, custom_high_examples, custom_negative_examples, lead_retention_months, updated_at)
-     VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, NOW())
+    `INSERT INTO growth_user_setting (user_id, auto_dm_min_level, custom_high_examples, custom_negative_examples, lead_retention_months, auto_chat_daily_limit, updated_at)
+     VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, NOW())
      ON CONFLICT (user_id) DO UPDATE SET
        auto_dm_min_level = EXCLUDED.auto_dm_min_level,
        custom_high_examples = EXCLUDED.custom_high_examples,
        custom_negative_examples = EXCLUDED.custom_negative_examples,
        lead_retention_months = EXCLUDED.lead_retention_months,
+       auto_chat_daily_limit = EXCLUDED.auto_chat_daily_limit,
        updated_at = NOW()`,
-    [userId, minLevel, JSON.stringify(high), JSON.stringify(neg), retention],
+    [userId, minLevel, JSON.stringify(high), JSON.stringify(neg), retention, chatLimit],
   );
   // 保存期限设置后立即异步执行一次该用户的过期清理（不阻塞接口返回）
   if (retention > 0) {
@@ -4959,12 +4989,22 @@ export async function reportWatchInbound(
     const gate = await query(
       `SELECT
          (SELECT MAX(sent_at) FROM growth_message WHERE lead_id = $1 AND direction = 'in') AS last_in,
-         (SELECT MAX(sent_at) FROM growth_message WHERE lead_id = $1 AND direction = 'out') AS last_out`,
-      [lead.id],
+         (SELECT MAX(sent_at) FROM growth_message WHERE lead_id = $1 AND direction = 'out') AS last_out,
+         (SELECT COUNT(*)::int FROM growth_dm_task WHERE user_id = $2 AND lead_id = $1
+            AND status IN ('pending_approval', 'approved', 'sending')) AS open_tasks,
+         (SELECT MAX(created_at) FROM growth_dm_task WHERE user_id = $2 AND lead_id = $1
+            AND source = 'reply' AND status IN ('failed', 'cancelled')) AS last_failed_at`,
+      [lead.id, userId],
     );
     const lastIn = gate.rows[0]?.last_in ? new Date(gate.rows[0].last_in).getTime() : 0;
     const lastOut = gate.rows[0]?.last_out ? new Date(gate.rows[0].last_out).getTime() : 0;
-    const needsReply = newInbound > 0 && lastIn > 0 && (!lastOut || lastIn >= lastOut);
+    const lastFailedAt = gate.rows[0]?.last_failed_at ? new Date(gate.rows[0].last_failed_at).getTime() : 0;
+    const openTasks = Number(gate.rows[0]?.open_tasks || 0);
+    // 是否存在「客户说了话但我方尚未发出回复」：不再要求本轮新插入 newInbound>0（避免一次只处理前3人后其余永久漏回）
+    const hasUnrepliedInbound = lastIn > 0 && (lastOut === 0 || lastIn > lastOut);
+    // 队列中已有待发/审核中回复任务时不重复调AI改内容；发送失败后 5 分钟冷却再重试避免刷屏
+    const inFailCooldown = lastFailedAt > lastIn && (Date.now() - lastFailedAt < 5 * 60 * 1000);
+    const needsReply = hasUnrepliedInbound && openTasks === 0 && !inFailCooldown;
 
     // AI 判定需要原始评论作为上下文
     if (!lead.comment_content && lead.comment_id) {
