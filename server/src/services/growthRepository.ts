@@ -4992,18 +4992,16 @@ export async function reportWatchInbound(
          (SELECT MAX(sent_at) FROM growth_message WHERE lead_id = $1 AND direction = 'out') AS last_out,
          (SELECT COUNT(*)::int FROM growth_dm_task WHERE user_id = $2 AND lead_id = $1
             AND status IN ('pending_approval', 'approved', 'sending')) AS open_tasks,
-         (SELECT MAX(created_at) FROM growth_dm_task WHERE user_id = $2 AND lead_id = $1
-            AND source = 'reply' AND status IN ('failed', 'cancelled')) AS last_failed_at`,
+         (SELECT COUNT(*)::int FROM growth_dm_task WHERE user_id = $2 AND lead_id = $1
+            AND source = 'reply' AND status IN ('failed', 'cancelled')
+            AND created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '5 minutes') AS recent_fail_cnt`,
       [lead.id, userId],
     );
     const lastIn = gate.rows[0]?.last_in ? new Date(gate.rows[0].last_in).getTime() : 0;
     const lastOut = gate.rows[0]?.last_out ? new Date(gate.rows[0].last_out).getTime() : 0;
-    const lastFailedAt = gate.rows[0]?.last_failed_at ? new Date(gate.rows[0].last_failed_at).getTime() : 0;
     const openTasks = Number(gate.rows[0]?.open_tasks || 0);
-    // 是否存在「客户说了话但我方尚未发出回复」：不再要求本轮新插入 newInbound>0（避免一次只处理前3人后其余永久漏回）
     const hasUnrepliedInbound = lastIn > 0 && (lastOut === 0 || lastIn > lastOut);
-    // 队列中已有待发/审核中回复任务时不重复调AI改内容；发送失败后 5 分钟冷却再重试避免刷屏
-    const inFailCooldown = lastFailedAt > lastIn && (Date.now() - lastFailedAt < 5 * 60 * 1000);
+    const inFailCooldown = Number(gate.rows[0]?.recent_fail_cnt || 0) > 0;
     const needsReply = hasUnrepliedInbound && openTasks === 0 && !inFailCooldown;
 
     // AI 判定需要原始评论作为上下文

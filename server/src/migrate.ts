@@ -4758,6 +4758,91 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_agent ADD COLUMN IF NOT EXISTS business_card_id INTEGER`);
     await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS company_profile JSONB`);
     await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS auto_chat_daily_limit INTEGER NOT NULL DEFAULT 8`);
+    await client.query(`ALTER TABLE growth_user_setting ADD COLUMN IF NOT EXISTS wecom_deal_config JSONB`);
+
+    // v2.23.0 微信承接与谈单成交闭环
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS deal_stage VARCHAR(32) NOT NULL DEFAULT 'new'`);
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS lead_id INTEGER`);
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(32)`);
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS business_card_id INTEGER`);
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS ai_note TEXT`);
+    await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS next_follow_at TIMESTAMP`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_customer_stage ON growth_wecom_customer(user_id, deal_stage)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_action (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        external_userid VARCHAR(64),
+        lead_id INTEGER,
+        customer_name VARCHAR(128),
+        kind VARCHAR(24) NOT NULL,
+        stage VARCHAR(24) NOT NULL DEFAULT 'pending_review',
+        channel VARCHAR(24) NOT NULL DEFAULT 'pc_host',
+        need_review BOOLEAN NOT NULL DEFAULT true,
+        title VARCHAR(200),
+        content TEXT,
+        payload JSONB DEFAULT '{}'::jsonb,
+        result JSONB DEFAULT '{}'::jsonb,
+        biz_card_id INTEGER,
+        error TEXT,
+        reviewed_at TIMESTAMP,
+        executed_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_action_stage ON growth_wecom_action(user_id, stage, created_at DESC)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_action_cust ON growth_wecom_action(user_id, external_userid, created_at DESC)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_quote (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        external_userid VARCHAR(64),
+        customer_name VARCHAR(128),
+        biz_card_id INTEGER,
+        action_id INTEGER,
+        title VARCHAR(200),
+        quote_no VARCHAR(64),
+        items JSONB DEFAULT '[]'::jsonb,
+        total_amount NUMERIC(12,2) DEFAULT 0,
+        discount NUMERIC(5,3) DEFAULT 1,
+        below_floor BOOLEAN NOT NULL DEFAULT false,
+        floor_reason TEXT,
+        doc_html TEXT,
+        status VARCHAR(24) NOT NULL DEFAULT 'draft',
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_quote_cust ON growth_wecom_quote(user_id, external_userid, created_at DESC)`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_wecom_ops_rule (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        rule_type VARCHAR(24) NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        enabled BOOLEAN NOT NULL DEFAULT false,
+        schedule_time VARCHAR(8) NOT NULL DEFAULT '09:30',
+        interval_days INTEGER NOT NULL DEFAULT 3,
+        festival_md VARCHAR(8),
+        stage_filter JSONB DEFAULT '[]'::jsonb,
+        inactive_days INTEGER NOT NULL DEFAULT 3,
+        content TEXT,
+        use_ai BOOLEAN NOT NULL DEFAULT false,
+        images JSONB DEFAULT '[]'::jsonb,
+        channel VARCHAR(24) NOT NULL DEFAULT 'review',
+        need_review BOOLEAN NOT NULL DEFAULT true,
+        daily_limit INTEGER NOT NULL DEFAULT 20,
+        like_prob INTEGER NOT NULL DEFAULT 30,
+        last_run_date VARCHAR(12),
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_ops_rule_user ON growth_wecom_ops_rule(user_id, rule_type, enabled)`);
 
     console.log('[Migrate] 数据库迁移完成');
   } finally {

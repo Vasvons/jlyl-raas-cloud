@@ -816,7 +816,7 @@ function xmlField(xml: string, tag: string): string {
   return m[1].replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim();
 }
 
-async function logWecomEvent(userId: number, externalUserid: string, content: string, direction: 'in' | 'out' = 'in', msgType = 'event') {
+async function logWecomEvent(userId: number, externalUserid: string, content: string, direction: 'in' | 'out' = 'out', msgType = 'event') {
   await query(
     `INSERT INTO growth_wecom_message (user_id, external_userid, direction, msg_type, content)
      VALUES ($1,$2,$3,$4,$5)`,
@@ -929,4 +929,8 @@ export async function handleWecomCallback(userId: number, xml: string): Promise<
   }
 
   return { handled: false, event };
+}
+
+export async function getWecomAccessToken(userId: number): Promise<{ token: string; cfg: WecomRawConfig }> {
+  return getToken(userId);
 }

@@ -7,6 +7,7 @@
  */
 import { runDueComprehensiveNodes } from './growthComprehensive';
 import { runAllUsersLeadRetentionCleanup, rescheduleAccountMonitorClaims } from './growthRepository';
+import { runWecomOpsTick } from './growthWecomDeal';
 
 let timer: NodeJS.Timeout | null = null;
 let running = false;
@@ -23,6 +24,12 @@ async function tick() {
       if (requeued > 0) console.log(`[AccountMonitor] ${requeued} 个指定账号巡检任务已按周期重新加入采集队列`);
     } catch (e: any) {
       console.warn('[AccountMonitor] 周期重排异常:', e?.message || e);
+    }
+    try {
+      const r = await runWecomOpsTick();
+      if (r.triggered > 0) console.log(`[WecomOps] 本次生成 ${r.triggered} 条微信运营动作`);
+    } catch (e: any) {
+      console.warn('[WecomOps] 调度异常:', e?.message || e);
     }
     // 线索保留期限自动清理：首次启动延迟约 2 分钟后执行一次，之后每 6 小时执行一次
     const now = Date.now();

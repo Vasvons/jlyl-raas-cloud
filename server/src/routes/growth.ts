@@ -145,6 +145,36 @@ import {
   decryptWecomMessage,
   handleWecomCallback,
 } from '../services/growthWecom';
+
+import {
+  getWecomDealConfig,
+  saveWecomDealConfig,
+  listWecomConversations,
+  getWecomConversationDetail,
+  updateWecomCustomerDeal,
+  appendWecomMessage,
+  createQuoteForCustomer,
+  getWecomQuoteDetail,
+  createContractForCustomer,
+  createMeetingInvite,
+  createWecomDirectMessage,
+  createAddContactTask,
+  listWecomActions,
+  getWecomOverviewStats,
+  reviewWecomAction,
+  cancelWecomAction,
+  dequeueApprovedWecomActions,
+  completeWecomAction,
+  suggestWecomFollowUp,
+  createWecomContactWay,
+  listWecomOpsRules,
+  saveWecomOpsRule,
+  deleteWecomOpsRule,
+  runSingleWecomOpsRuleNow,
+  ingestWecomInboundMessages,
+  deleteWecomConversationFull,
+  deleteWecomActionRecord,
+} from '../services/growthWecomDeal';
 import {
   listBlacklist,
   addBlacklist,
@@ -1657,7 +1687,7 @@ router.post('/worker/watch/:accountId/inbound', async (req, res) => {
           `SELECT COUNT(*)::int AS c FROM growth_dm_task
            WHERE user_id = $1 AND lead_id = $2 AND source = 'reply'
              AND status IN ('pending_approval', 'approved', 'sending', 'sent')
-             AND created_at >= (CURRENT_TIMESTAMP - INTERVAL '24 hours')`,
+             AND created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '24 hours'`,
           [userId, lead.id],
         );
         if (Number(cnt.rows[0]?.c || 0) >= chatDailyLimit) {
@@ -2084,6 +2114,169 @@ function buildWecomCallbackUrl(req: Request, uid: number): string {
       }`;
   return `${base}/api/growth/wecom/callback/${uid}`;
 }
+
+/* ---------------- v2.23.0 微信承接：谈单成交 / 审核中心 / PC 托管 / 运营自动化 ---------------- */
+
+router.get('/wecom/deal/config', async (req, res) => {
+  try { res.json({ code: 200, data: await getWecomDealConfig(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.put('/wecom/deal/config', async (req, res) => {
+  try { res.json({ code: 200, data: await saveWecomDealConfig(getUserId(req), req.body || {}) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.get('/wecom/deal/stats', async (req, res) => {
+  try { res.json({ code: 200, data: await getWecomOverviewStats(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.get('/wecom/deal/conversations', async (req, res) => {
+  try {
+    const list = await listWecomConversations(getUserId(req), { stage: String(req.query.stage || 'all'), keyword: String(req.query.keyword || ''), limit: Number(req.query.limit) || 200 });
+    res.json({ code: 200, data: list });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.get('/wecom/deal/conversations/:externalUserid', async (req, res) => {
+  try {
+    const d = await getWecomConversationDetail(getUserId(req), String(req.params.externalUserid));
+    if (!d) return fail(res, '客户不存在', 404);
+    res.json({ code: 200, data: d });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.delete('/wecom/deal/conversations/:externalUserid', async (req, res) => {
+  try { res.json({ code: 200, data: await deleteWecomConversationFull(getUserId(req), String(req.params.externalUserid)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.put('/wecom/deal/conversations/:externalUserid', async (req, res) => {
+  try {
+    const d = await updateWecomCustomerDeal(getUserId(req), String(req.params.externalUserid), req.body || {});
+    if (!d) return fail(res, '更新失败（请检查阶段取值或客户是否存在）');
+    res.json({ code: 200, data: d });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/conversations/:externalUserid/messages', async (req, res) => {
+  try {
+    const { direction = 'in', content = '' } = req.body || {};
+    await appendWecomMessage(getUserId(req), String(req.params.externalUserid), direction === 'out' ? 'out' : 'in', String(content || ''), 'text');
+    res.json({ code: 200, data: { ok: true } });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/conversations/:externalUserid/messages/send', async (req, res) => {
+  try {
+    const r = await createWecomDirectMessage(getUserId(req), String(req.params.externalUserid), String(req.body?.content || ''));
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/conversations/:externalUserid/quote', async (req, res) => {
+  try {
+    const r = await createQuoteForCustomer(getUserId(req), String(req.params.externalUserid), req.body || {});
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.get('/wecom/deal/quotes/:id', async (req, res) => {
+  try {
+    const q = await getWecomQuoteDetail(getUserId(req), Number(req.params.id));
+    if (!q) return fail(res, '报价单不存在', 404);
+    res.json({ code: 200, data: q });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/conversations/:externalUserid/contract', async (req, res) => {
+  try {
+    const r = await createContractForCustomer(getUserId(req), String(req.params.externalUserid), req.body || {});
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/conversations/:externalUserid/meeting', async (req, res) => {
+  try {
+    const r = await createMeetingInvite(getUserId(req), String(req.params.externalUserid), req.body || {});
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/conversations/:externalUserid/suggest', async (req, res) => {
+  try {
+    const r = await suggestWecomFollowUp(getUserId(req), String(req.params.externalUserid), String(req.body?.instruction || ''));
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.get('/wecom/deal/actions', async (req, res) => {
+  try {
+    const list = await listWecomActions(getUserId(req), { stage: String(req.query.stage || 'all'), kind: String(req.query.kind || 'all'), limit: Number(req.query.limit) || 100 });
+    res.json({ code: 200, data: list });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/actions/:id/review', async (req, res) => {
+  try {
+    const r = await reviewWecomAction(getUserId(req), Number(req.params.id), req.body || {});
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.delete('/wecom/deal/actions/:id', async (req, res) => {
+  try { res.json({ code: 200, data: await deleteWecomActionRecord(getUserId(req), Number(req.params.id)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/actions/:id/cancel', async (req, res) => {
+  try { res.json({ code: 200, data: await cancelWecomAction(getUserId(req), Number(req.params.id)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+
+router.post('/wecom/deal/add-contact', async (req, res) => {
+  try {
+    const r = await createAddContactTask(getUserId(req), String(req.body?.phone || ''), req.body?.remark, req.body?.leadId ? Number(req.body.leadId) : undefined);
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/contact-ways', async (req, res) => {
+  try {
+    const r = await createWecomContactWay(getUserId(req), { leadId: req.body?.leadId ? Number(req.body.leadId) : undefined, remark: req.body?.remark });
+    if ('error' in r) return fail(res, String(r.error));
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+// 桌面 PC 窗口托管与 MCP 执行器接口
+router.post('/wecom/deal/host/dequeue', async (req, res) => {
+  try { res.json({ code: 200, data: await dequeueApprovedWecomActions(getUserId(req), Number(req.body?.limit) || 4) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/host/complete', async (req, res) => {
+  try {
+    const { actionId, ok, result, error, sync_out_message } = req.body || {};
+    const r = await completeWecomAction(getUserId(req), Number(actionId), { ok: Boolean(ok), result, error, sync_out_message });
+    if (!r) return fail(res, '动作不存在', 404);
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/host/ingest-messages', async (req, res) => {
+  try {
+    const r = await ingestWecomInboundMessages(getUserId(req), String(req.body?.externalUserid || ''), Array.isArray(req.body?.messages) ? req.body.messages : []);
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+
+// 运营自动化规则（问候/回访/节日/朋友圈/刷圈互动）
+router.get('/wecom/deal/ops-rules', async (req, res) => {
+  try { res.json({ code: 200, data: await listWecomOpsRules(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/ops-rules', async (req, res) => {
+  try { res.json({ code: 200, data: await saveWecomOpsRule(getUserId(req), req.body || {}, req.body?.id ? Number(req.body.id) : null) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.put('/wecom/deal/ops-rules/:id', async (req, res) => {
+  try {
+    const r = await saveWecomOpsRule(getUserId(req), req.body || {}, Number(req.params.id));
+    if (!r) return fail(res, '规则不存在', 404);
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
+router.delete('/wecom/deal/ops-rules/:id', async (req, res) => {
+  try { res.json({ code: 200, data: await deleteWecomOpsRule(getUserId(req), Number(req.params.id)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
+router.post('/wecom/deal/ops-rules/:id/run-now', async (req, res) => {
+  try {
+    const r = await runSingleWecomOpsRuleNow(getUserId(req), Number(req.params.id));
+    if (r && 'error' in r) return fail(res, String(r.error), 404);
+    res.json({ code: 200, data: r });
+  } catch (e: any) { fail(res, e.message, 500); }
+});
 
 router.get('/wecom/config', async (req, res) => {
   try {
