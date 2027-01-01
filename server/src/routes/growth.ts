@@ -998,6 +998,141 @@ router.post('/comments/ai-refine', async (req, res) => {
   }
 });
 
+// v2.24.2 业务员人设 AI 话术生成（首次私信草稿 / 已有会话回复，纯生成不入队）
+router.post('/ai/dm-draft', async (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const commentId = Number(req.body?.comment_id || 0) || 0;
+    const leadId = Number(req.body?.lead_id || 0) || 0;
+    let lead: any = null;
+    let comment: any = null;
+
+    if (leadId) {
+      const r = await query('SELECT * FROM growth_lead WHERE id = $1 AND user_id = $2', [leadId, userId]);
+      lead = r.rows[0] || null;
+      if (!lead) return fail(res, '线索不存在', 404);
+      if (lead.comment_id) {
+        const cr = await query('SELECT id, author_name, content, demand_summary, source_keyword FROM growth_comment WHERE id = $1 AND user_id = $2', [lead.comment_id, userId]);
+        comment = cr.rows[0] || null;
+      }
+    } else if (commentId) {
+      const cr = await query(
+        'SELECT id, lead_id, account_id, author_name, content, demand_summary, matched_keywords, source_keyword FROM growth_comment WHERE id = $1 AND user_id = $2',
+        [commentId, userId],
+      );
+      comment = cr.rows[0] || null;
+      if (!comment) return fail(res, '评论不存在', 404);
+      if (comment.lead_id) {
+        const lr = await query('SELECT * FROM growth_lead WHERE id = $1 AND user_id = $2', [Number(comment.lead_id), userId]);
+        lead = lr.rows[0] || null;
+      }
+    } else {
+      return fail(res, '请提供 comment_id 或 lead_id', 400);
+    }
+
+    const accountId = Number(lead?.account_id || comment?.account_id || req.body?.account_id || 0) || 0;
+    const [config, companyProfile, agent] = await Promise.all([
+      getDefaultModelConfig(userId),
+      getCompanyProfile(userId),
+      accountId ? getGrowthAgentForAccount(userId, accountId) : Promise.resolve(null),
+    ]);
+    if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
+      return fail(res, '未配置可用 AI 模型，请先在后台配置模型 KEY', 400);
+    }
+    let apiKey = '';
+    try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }
+    if (!apiKey) return fail(res, 'AI KEY 解密失败，请检查模型配置', 400);
+
+    let bizCard: any = null;
+    if (agent?.business_card_id) {
+      try { bizCard = await getBusinessCard(userId, Number(agent.business_card_id)); } catch { bizCard = null; }
+    }
+    let legacyKnowledge: any[] = [];
+    if (!bizCard && agent?.bind_knowledge !== false) {
+      try { legacyKnowledge = await getEnterpriseKnowledges(userId); } catch { legacyKnowledge = []; }
+    }
+    const bizDigest = buildBusinessCardDigest(bizCard, companyProfile);
+    const legacyDigest = !bizCard && legacyKnowledge.length ? buildKnowledgeDigest(legacyKnowledge) : '';
+    const digest = [bizDigest, legacyDigest].filter(Boolean).join('\n\n') || '（暂未绑定业务卡片，保持通用礼貌，不编造具体参数或价格）';
+
+    const agentStyles = Array.isArray(agent?.style) ? agent.style.filter(Boolean).join('、') : '';
+    const agentPersona = [
+      agent ? `你扮演的业务员：${agent.name}${agent.role ? `（${agent.role}）` : ''}` : '你扮演一名经验丰富、真诚亲切的企业业务员',
+      agentStyles ? `说话风格：${agentStyles}` : '说话风格：自然、真诚、接地气、像真人聊天',
+      agent?.limits ? `能力边界与红线：${agent.limits}` : '',
+    ].filter(Boolean).join('\n');
+
+    let recentMessages: Array<{ direction: string; content: string }> = [];
+    if (lead?.id) {
+      const mr = await query(
+        'SELECT direction, content FROM growth_message WHERE lead_id = $1 AND user_id = $2 ORDER BY sent_at DESC, id DESC LIMIT 12',
+        [lead.id, userId],
+      );
+      recentMessages = mr.rows.reverse();
+    }
+    const dialogText = recentMessages.map((m) => `${m.direction === 'out' ? '我方' : '对方'}：${m.content}`).join('\n');
+    const isLeadReply = Boolean(lead && (dialogText || req.body?.mode === 'lead_reply'));
+
+    const system = [
+      agentPersona,
+      isLeadReply
+        ? '任务：根据对方评论和最近的私信聊天记录，以该业务员的口吻写下一句自然的私信回复话术。'
+        : '任务：对方刚在视频下留了评论，以该业务员的口吻写第一条主动私信触达的开场白，要像刷到评论后真人随手发出的私信，不像群发广告。',
+      '要求：',
+      '1. 先接住对方评论/上句话里的具体关注点或需求，再自然带出你能提供的帮助，不要上来就硬推产品。',
+      '2. 口语化、简短精炼（45~90字），最多带1个轻量问题或邀请对方说需求/留手机号详聊；不要每句都机械索要电话。',
+      '3. 安全红线：绝不主动发我方微信号、手机号、二维码、链接；绝不说“加微信/加V/扫码”；绝不索要对方微信号（如需深入沟通可自然邀请留“手机号/电话”）。',
+      '4. 不编造精确报价、不承诺无法兑现的效果。',
+      `5. 业务资料参考：\n${digest}`,
+      '只输出这一条话术正文本身，不要引号、不要“话术：”等任何前缀、不要任何解释说明。',
+    ].join('\n');
+
+    const userPrompt = [
+      `对方昵称：${lead?.user_name || comment?.author_name || '抖音用户'}`,
+      (lead?.comment_content || comment?.content) ? `对方评论：${lead?.comment_content || comment?.content}` : '',
+      (lead?.demand_summary || comment?.demand_summary) ? `意向/需求摘要：${lead?.demand_summary || comment?.demand_summary}` : '',
+      (comment?.source_keyword || lead?.source_keyword) ? `业务方向参考：${comment?.source_keyword || lead?.source_keyword}` : '',
+      dialogText ? `最近私信对话：\n${dialogText}` : '',
+      isLeadReply ? '请写出下一句回复话术正文：' : '请写出第一条私信开场白话术正文：',
+    ].filter(Boolean).join('\n\n');
+
+    const cleanDraft = (raw: string) => String(raw || '')
+      .trim()
+      .replace(/^(话术|回复|私信话术|开场白)\s*[:：]\s*/i, '')
+      .replace(/^["「『]+|["」』]+$/g, '')
+      .trim();
+
+    let draft = '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const result = await chatCompletion({
+          baseUrl: config.base_url,
+          apiKey,
+          model: config.model_name,
+          messages: [
+            { role: 'system', content: attempt === 0 ? system : `${system}\n注意：上一版触发了联系方式安全红线，请严格重写，去掉任何微信/链接/加V表达。` },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.65,
+          maxTokens: 260,
+          timeout: 40000,
+        });
+        draft = cleanDraft(result.content || '').slice(0, 240);
+      } catch (err: any) {
+        return fail(res, `AI 话术生成失败：${err?.message || '模型调用异常'}`, 502);
+      }
+      if (draft && evaluateLeadReplySafety(draft).safe) break;
+    }
+    if (!draft) return fail(res, 'AI 未返回有效话术，请再试一次', 502);
+    if (!evaluateLeadReplySafety(draft).safe) {
+      return fail(res, `AI 话术命中安全红线（${evaluateLeadReplySafety(draft).reason}），请再点一次重新生成`, 422);
+    }
+    res.json({ code: 200, data: { draft, agent_name: agent?.name || null, mode: isLeadReply ? 'lead_reply' : 'dm_first' } });
+  } catch (err: any) {
+    fail(res, err?.message || 'AI 话术生成异常', 500);
+  }
+});
+
 router.post('/comments/:id/queue-dm', async (req, res) => {
   try {
     const { content, account_id } = req.body || {};
