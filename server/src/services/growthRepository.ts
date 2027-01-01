@@ -1218,6 +1218,7 @@ export async function updateGrowthAgent(
     bind_product?: boolean;
     status?: string;
     business_card_id?: number | null;
+    wecom_userid?: string | null;
   },
 ) {
   const sets: string[] = ['updated_at = NOW()'];
@@ -1239,6 +1240,7 @@ export async function updateGrowthAgent(
   if (input.bind_product !== undefined) push('bind_product', Boolean(input.bind_product));
   if (input.status !== undefined) push('status', input.status === 'paused' ? 'paused' : 'active');
   if (input.business_card_id !== undefined) push('business_card_id', input.business_card_id ? Number(input.business_card_id) : null);
+  if (input.wecom_userid !== undefined) push('wecom_userid', String(input.wecom_userid || '').trim() || null);
   params.push(agentId, userId);
   const result = await query(
     `UPDATE growth_agent SET ${sets.join(', ')}

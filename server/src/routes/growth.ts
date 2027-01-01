@@ -174,6 +174,7 @@ import {
   ingestWecomInboundMessages,
   deleteWecomConversationFull,
   deleteWecomActionRecord,
+  listWecomFollowUsers,
 } from '../services/growthWecomDeal';
 import {
   listBlacklist,
@@ -2117,6 +2118,9 @@ function buildWecomCallbackUrl(req: Request, uid: number): string {
 
 /* ---------------- v2.23.0 微信承接：谈单成交 / 审核中心 / PC 托管 / 运营自动化 ---------------- */
 
+router.get('/wecom/follow-users', async (req, res) => {
+  try { res.json({ code: 200, data: await listWecomFollowUsers(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
+});
 router.get('/wecom/deal/config', async (req, res) => {
   try { res.json({ code: 200, data: await getWecomDealConfig(getUserId(req)) }); } catch (e: any) { fail(res, e.message, 500); }
 });
@@ -2128,7 +2132,7 @@ router.get('/wecom/deal/stats', async (req, res) => {
 });
 router.get('/wecom/deal/conversations', async (req, res) => {
   try {
-    const list = await listWecomConversations(getUserId(req), { stage: String(req.query.stage || 'all'), keyword: String(req.query.keyword || ''), limit: Number(req.query.limit) || 200 });
+    const list = await listWecomConversations(getUserId(req), { stage: String(req.query.stage || 'all'), keyword: String(req.query.keyword || ''), limit: Number(req.query.limit) || 200, agentId: req.query.agentId ? Number(req.query.agentId) : undefined });
     res.json({ code: 200, data: list });
   } catch (e: any) { fail(res, e.message, 500); }
 });

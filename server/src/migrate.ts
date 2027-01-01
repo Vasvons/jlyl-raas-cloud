@@ -4767,6 +4767,7 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS business_card_id INTEGER`);
     await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS ai_note TEXT`);
     await client.query(`ALTER TABLE growth_wecom_customer ADD COLUMN IF NOT EXISTS next_follow_at TIMESTAMP`);
+    await client.query(`ALTER TABLE growth_agent ADD COLUMN IF NOT EXISTS wecom_userid VARCHAR(64)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_wecom_customer_stage ON growth_wecom_customer(user_id, deal_stage)`);
 
     await client.query(`

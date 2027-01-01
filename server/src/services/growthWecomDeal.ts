@@ -243,7 +243,7 @@ function buildQuoteText(quoteNo: string, items: any[], total: number, companyNam
 
 export async function listWecomConversations(
   userId: number,
-  filters: { stage?: string; keyword?: string; limit?: number } = {},
+  filters: { stage?: string; keyword?: string; limit?: number; agentId?: number } = {},
 ) {
   const where: string[] = ['c.user_id = $1'];
   const params: any[] = [userId];
@@ -255,9 +255,16 @@ export async function listWecomConversations(
     params.push(`%${filters.keyword.trim()}%`);
     where.push(`(c.name ILIKE $${params.length} OR COALESCE(c.corp_name,'') ILIKE $${params.length})`);
   }
+  if (filters.agentId && Number(filters.agentId) > 0) {
+    params.push(Number(filters.agentId));
+    const idx = params.length;
+    where.push(`(gl.agent_id = $${idx} OR c.follow_userid = (SELECT wecom_userid FROM growth_agent WHERE id = $${idx} AND user_id = $1))`);
+  }
   params.push(Math.min(500, Math.max(1, Number(filters.limit) || 200)));
   const r = await query(
     `SELECT c.*, bc.name AS business_card_name, bc.theme_color AS business_card_color,
+       COALESCE(gl.agent_id, (SELECT a2.id FROM growth_agent a2 WHERE a2.user_id = c.user_id AND a2.wecom_userid = c.follow_userid LIMIT 1)) AS owner_agent_id,
+       COALESCE(gl_agent.name, (SELECT a3.name FROM growth_agent a3 WHERE a3.user_id = c.user_id AND a3.wecom_userid = c.follow_userid LIMIT 1)) AS owner_agent_name,
        (SELECT content FROM growth_wecom_message m WHERE m.user_id = c.user_id AND m.external_userid = c.external_userid
           AND COALESCE(m.msg_type, 'text') NOT IN ('event', 'system') ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_preview,
        (SELECT created_at FROM growth_wecom_message m WHERE m.user_id = c.user_id AND m.external_userid = c.external_userid
@@ -265,6 +272,8 @@ export async function listWecomConversations(
        (SELECT COUNT(*)::int FROM growth_wecom_action a WHERE a.user_id = c.user_id AND a.external_userid = c.external_userid AND a.stage = 'pending_review') AS pending_count
      FROM growth_wecom_customer c
      LEFT JOIN growth_business_card bc ON bc.id = c.business_card_id
+     LEFT JOIN growth_lead gl ON gl.id = c.lead_id AND gl.user_id = c.user_id
+     LEFT JOIN growth_agent gl_agent ON gl_agent.id = gl.agent_id AND gl_agent.user_id = c.user_id
      WHERE ${where.join(' AND ')}
      ORDER BY COALESCE(c.last_msg_at, c.updated_at, c.created_at) DESC
      LIMIT $${params.length}`,
@@ -1074,4 +1083,21 @@ export async function deleteWecomActionRecord(userId: number, actionId: number) 
   if (qid) await query(`DELETE FROM growth_wecom_quote WHERE id = $1 AND user_id = $2`, [qid, userId]);
   await query(`DELETE FROM growth_wecom_action WHERE id = $1 AND user_id = $2`, [actionId, userId]);
   return { ok: true };
+}
+
+/** 获取企微客户联系成员列表（供业务员绑定企微身份下拉选择） */
+export async function listWecomFollowUsers(userId: number): Promise<{ ok: boolean; userids: string[]; error?: string }> {
+  try {
+    const { token } = await getWecomAccessToken(userId);
+    const resp = await axios.get(`https://qyapi.weixin.qq.com/cgi-bin/externalcontact/get_follow_user_list?access_token=${token}`, { timeout: 12000 });
+    const d: any = resp.data || {};
+    if (d.errcode !== 0) return { ok: false, userids: [], error: `企微返回错误 ${d.errcode}：${d.errmsg}` };
+    const set = new Set<string>((Array.isArray(d.follow_user) ? d.follow_user : []).map(String));
+    const bound = await query(`SELECT wecom_userid FROM growth_agent WHERE user_id = $1 AND wecom_userid IS NOT NULL`, [userId]);
+    bound.rows.forEach((r: any) => { if (r.wecom_userid) set.add(String(r.wecom_userid)); });
+    return { ok: true, userids: Array.from(set) };
+  } catch (e: any) {
+    const rows = await query(`SELECT DISTINCT follow_userid FROM growth_wecom_customer WHERE user_id = $1 AND follow_userid IS NOT NULL`, [userId]);
+    return { ok: rows.rows.length > 0, userids: rows.rows.map((r: any) => String(r.follow_userid)), error: e.message };
+  }
 }
