@@ -120,7 +120,7 @@ import {
   cancelTaskCardClaim,
   buildBusinessCardDigest,
 } from '../services/growthBusinessCards';
-import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
+import { getDefaultModelConfig, getEnterpriseKnowledges, isUserAgent } from '../repository';
 import { decrypt } from '../utils/crypto';
 import {
   getWecomConfigRow,
@@ -1017,31 +1017,66 @@ router.post('/ai/dm-draft', async (req, res) => {
       }
     } else if (commentId) {
       const cr = await query(
-        'SELECT id, lead_id, account_id, author_name, content, demand_summary, matched_keywords, source_keyword FROM growth_comment WHERE id = $1 AND user_id = $2',
+        'SELECT id, account_id, author_name, author_profile_url, content, demand_summary, matched_keywords, source_keyword FROM growth_comment WHERE id = $1 AND user_id = $2',
         [commentId, userId],
       );
       comment = cr.rows[0] || null;
       if (!comment) return fail(res, '评论不存在', 404);
-      if (comment.lead_id) {
-        const lr = await query('SELECT * FROM growth_lead WHERE id = $1 AND user_id = $2', [Number(comment.lead_id), userId]);
-        lead = lr.rows[0] || null;
-      }
+      const lr = await query(
+        `SELECT * FROM growth_lead
+         WHERE user_id = $2 AND (
+           comment_id = $1
+           OR ($3::text <> '' AND profile_url = $3)
+         )
+         ORDER BY (comment_id = $1) DESC, updated_at DESC NULLS LAST, id DESC
+         LIMIT 1`,
+        [commentId, userId, String(comment.author_profile_url || '')],
+      );
+      lead = lr.rows[0] || null;
     } else {
       return fail(res, '请提供 comment_id 或 lead_id', 400);
     }
 
     const accountId = Number(lead?.account_id || comment?.account_id || req.body?.account_id || 0) || 0;
-    const [config, companyProfile, agent] = await Promise.all([
+    const [defaultCfg, agentIsAgent, companyProfile, agent] = await Promise.all([
       getDefaultModelConfig(userId),
+      isUserAgent(userId),
       getCompanyProfile(userId),
       accountId ? getGrowthAgentForAccount(userId, accountId) : Promise.resolve(null),
     ]);
-    if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
-      return fail(res, '未配置可用 AI 模型，请先在后台配置模型 KEY', 400);
+    // 代理严格只用自有模型；非代理（管理员/客户）默认模型本身已用共享池时，允许回退其它启用的共享模型
+    const allowSharedPool = !agentIsAgent;
+    const extraModels = await query(
+      `SELECT id, model_name, api_key_encrypted, base_url
+       FROM ai_model_config
+       WHERE is_active = true
+         AND (user_id = $1 OR ($2::boolean = true AND user_id IS NULL))
+         AND api_key_encrypted IS NOT NULL AND api_key_encrypted != ''
+         AND base_url IS NOT NULL AND base_url != ''
+         AND base_url LIKE '%/chat/completions%'
+       ORDER BY (user_id = $1) DESC NULLS LAST, use_for_collect DESC NULLS LAST, update_time DESC NULLS LAST, id DESC
+       LIMIT 12`,
+      [userId, allowSharedPool],
+    );
+
+    // 严格只用当前用户自有模型（不跨代理共享 KEY）：默认模型优先，欠费/失败时回退同账号其它已配置模型
+    const candidates: Array<{ model_name: string; base_url: string; apiKey: string }> = [];
+    const seenModelKey = new Set<string>();
+    const pushCandidate = (row: any) => {
+      if (!row?.api_key_encrypted || !row?.base_url || !row?.model_name) return;
+      let apiKey = '';
+      try { apiKey = decrypt(row.api_key_encrypted); } catch { apiKey = ''; }
+      if (!apiKey) return;
+      const sig = `${row.base_url}|${row.model_name}|${apiKey.slice(-6)}`;
+      if (seenModelKey.has(sig)) return;
+      seenModelKey.add(sig);
+      candidates.push({ model_name: row.model_name, base_url: row.base_url, apiKey });
+    };
+    pushCandidate(defaultCfg);
+    for (const row of extraModels.rows) pushCandidate(row);
+    if (candidates.length === 0) {
+      return fail(res, '未配置可用 AI 模型，请先在模型配置中添加有效 KEY', 400);
     }
-    let apiKey = '';
-    try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }
-    if (!apiKey) return fail(res, 'AI KEY 解密失败，请检查模型配置', 400);
 
     let bizCard: any = null;
     if (agent?.business_card_id) {
@@ -1103,29 +1138,44 @@ router.post('/ai/dm-draft', async (req, res) => {
       .trim();
 
     let draft = '';
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        const result = await chatCompletion({
-          baseUrl: config.base_url,
-          apiKey,
-          model: config.model_name,
-          messages: [
-            { role: 'system', content: attempt === 0 ? system : `${system}\n注意：上一版触发了联系方式安全红线，请严格重写，去掉任何微信/链接/加V表达。` },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0.65,
-          maxTokens: 260,
-          timeout: 40000,
-        });
-        draft = cleanDraft(result.content || '').slice(0, 240);
-      } catch (err: any) {
-        return fail(res, `AI 话术生成失败：${err?.message || '模型调用异常'}`, 502);
+    const errs: string[] = [];
+    const startedAt = Date.now();
+    const tryList = candidates.slice(0, 4);
+    for (const cand of tryList) {
+      if (Date.now() - startedAt > 80000) break;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (Date.now() - startedAt > 80000) break;
+        try {
+          const result = await chatCompletion({
+            baseUrl: cand.base_url,
+            apiKey: cand.apiKey,
+            model: cand.model_name,
+            messages: [
+              { role: 'system', content: attempt === 0 ? system : `${system}\n注意：上一版触发了联系方式安全红线，请严格重写，去掉任何微信/链接/加V表达。` },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature: 0.65,
+            maxTokens: 260,
+            timeout: 18000,
+          });
+          const txt = cleanDraft(result.content || '').slice(0, 240);
+          if (txt && evaluateLeadReplySafety(txt).safe) {
+            draft = txt;
+            break;
+          }
+          if (!txt) errs.push(`${cand.model_name}: 返回内容为空`);
+        } catch (err: any) {
+          const status = err?.response?.status || err?.status || '';
+          const detail = err?.response?.data?.error?.message || err?.message || '模型调用异常';
+          errs.push(`${cand.model_name}: ${status ? status + ' ' : ''}${String(detail).slice(0, 70)}`);
+          break;
+        }
       }
-      if (draft && evaluateLeadReplySafety(draft).safe) break;
+      if (draft) break;
     }
-    if (!draft) return fail(res, 'AI 未返回有效话术，请再试一次', 502);
-    if (!evaluateLeadReplySafety(draft).safe) {
-      return fail(res, `AI 话术命中安全红线（${evaluateLeadReplySafety(draft).reason}），请再点一次重新生成`, 422);
+    const lastError = errs.slice(-2).join('；');
+    if (!draft) {
+      return fail(res, `AI 话术生成失败（当前账号已配置模型均不可用）：${lastError || '无有效输出'}。请到模型配置检查 KEY 额度或更换可用模型`, 502);
     }
     res.json({ code: 200, data: { draft, agent_name: agent?.name || null, mode: isLeadReply ? 'lead_reply' : 'dm_first' } });
   } catch (err: any) {
