@@ -3409,6 +3409,16 @@ export async function listComments(
        SELECT r.*,
               l.id AS lead_id, l.stage AS lead_stage, l.unread_count AS lead_unread_count,
               l.last_inbound_at, l.wecom_friend_status, l.last_message,
+              CASE WHEN l.id IS NOT NULL THEN (
+                SELECT COALESCE(json_agg(json_build_object('d', sub.direction, 'c', sub.content, 't', sub.sent_at) ORDER BY sub.sent_at ASC, sub.id ASC), '[]'::json)
+                FROM (
+                  SELECT gm.id, gm.direction, gm.content, gm.sent_at
+                  FROM growth_message gm
+                  WHERE gm.lead_id = l.id
+                  ORDER BY gm.sent_at DESC, gm.id DESC
+                  LIMIT 14
+                ) sub
+              ) ELSE '[]'::json END AS recent_msgs,
               COALESCE(l.contact_phone, r.contact_phone) AS lead_contact_phone,
               COALESCE(l.contact_wechat, r.contact_wechat) AS lead_contact_wechat
        FROM ranked r
