@@ -1167,15 +1167,16 @@ router.post('/ai/dm-draft', async (req, res) => {
         } catch (err: any) {
           const status = err?.response?.status || err?.status || '';
           const detail = err?.response?.data?.error?.message || err?.message || '模型调用异常';
-          errs.push(`${cand.model_name}: ${status ? status + ' ' : ''}${String(detail).slice(0, 70)}`);
+          const brief = String(detail).replace(/\(request_id:[^)]*\)?/gi, '').trim().slice(0, 50);
+          errs.push(`${cand.model_name}: ${status ? status + ' ' : ''}${brief}`);
           break;
         }
       }
       if (draft) break;
     }
-    const lastError = errs.slice(-2).join('；');
+    const lastError = errs.slice(0, 3).join('；');
     if (!draft) {
-      return fail(res, `AI 话术生成失败（当前账号已配置模型均不可用）：${lastError || '无有效输出'}。请到模型配置检查 KEY 额度或更换可用模型`, 502);
+      return fail(res, `AI 话术生成失败：${lastError || '模型未返回有效内容'}。请检查模型 KEY 余额（当前默认模型若提示 402 即为账户欠费）或在模型配置中更换可用模型`, 502);
     }
     res.json({ code: 200, data: { draft, agent_name: agent?.name || null, mode: isLeadReply ? 'lead_reply' : 'dm_first' } });
   } catch (err: any) {
