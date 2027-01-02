@@ -7,7 +7,8 @@
  */
 import { query, pool } from '../db';
 import { chatCompletion } from './content/aiClient';
-import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
+import { getEnterpriseKnowledges } from '../repository';
+import { getModuleModelConfigCompat } from './moduleApiProfile';
 import { decrypt } from '../utils/crypto';
 import { getBusinessCard, buildBusinessCardDigest, getCompanyProfile } from './growthBusinessCards';
 import { createMomentTask } from './growthWecom';
@@ -374,9 +375,9 @@ async function resolveCustomerBizCard(userId: number, cust: any) {
 }
 
 async function callAiJsonOrText(userId: number, system: string, prompt: string, maxTokens = 1000): Promise<string> {
-  const config = await getDefaultModelConfig(userId);
+  const config = await getModuleModelConfigCompat(userId, 'growth');
   if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
-    throw new Error('未配置可用的 AI 模型（请先在内容中枢/模型配置中设置 API KEY）');
+    throw new Error('未配置聚量AI获客专用 AI 模型（请前往门户「API 管理」为聚量AI获客配置大模型 API Key）');
   }
   const apiKey = decrypt(config.api_key_encrypted);
   if (!apiKey) throw new Error('AI KEY 解密失败');

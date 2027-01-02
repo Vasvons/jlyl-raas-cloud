@@ -120,7 +120,9 @@ import {
   cancelTaskCardClaim,
   buildBusinessCardDigest,
 } from '../services/growthBusinessCards';
-import { getDefaultModelConfig, getEnterpriseKnowledges, isUserAgent } from '../repository';
+import { getEnterpriseKnowledges } from '../repository';
+import { getModuleModelConfigCompat } from '../services/moduleApiProfile';
+import growthStudioRoutes from './growthStudio';
 import { decrypt } from '../utils/crypto';
 import {
   getWecomConfigRow,
@@ -268,6 +270,9 @@ router.post(
 );
 
 router.use(authMiddleware);
+
+// v2.25.0 聚量AI获客专属：内容生产 / 矩阵发布队列 / 素材库 / 专属代理池（独立模块内闭环）
+router.use(growthStudioRoutes);
 
 function getUserId(req: Request): number {
   const user = (req as any).user;
@@ -482,8 +487,8 @@ router.post('/accounts', async (req, res) => {
   try {
     const { account_name, storage_state, avatar_url, expires_at, platform, machine_id } = req.body || {};
     if (!storage_state) return fail(res, '缺少登录态 storage_state');
-    const platformKey = platform === 'xhs' ? 'xhs' : platform === 'sph' ? 'sph' : 'dy';
-    const defaultName = platformKey === 'xhs' ? '小红书账号' : platformKey === 'sph' ? '视频号账号' : '抖音账号';
+    const platformKey = platform === 'xhs' ? 'xhs' : platform === 'sph' ? 'sph' : platform === 'wxgzh' ? 'wxgzh' : 'dy';
+    const defaultName = platformKey === 'xhs' ? '小红书账号' : platformKey === 'sph' ? '视频号账号' : platformKey === 'wxgzh' ? '公众号账号' : '抖音账号';
     const result = await createGrowthAccount(getUserId(req), {
       platform: platformKey,
       account_name: account_name || defaultName,
@@ -706,7 +711,7 @@ router.post('/ai/suggest-task', async (req, res) => {
     const body = req.body || {};
     const [knowledge, config] = await Promise.all([
       getEnterpriseKnowledges(userId),
-      getDefaultModelConfig(userId),
+      getModuleModelConfigCompat(userId, 'growth'),
     ]);
 
     if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
@@ -1038,45 +1043,17 @@ router.post('/ai/dm-draft', async (req, res) => {
     }
 
     const accountId = Number(lead?.account_id || comment?.account_id || req.body?.account_id || 0) || 0;
-    const [defaultCfg, agentIsAgent, companyProfile, agent] = await Promise.all([
-      getDefaultModelConfig(userId),
-      isUserAgent(userId),
+    const [config, companyProfile, agent] = await Promise.all([
+      getModuleModelConfigCompat(userId, 'growth'),
       getCompanyProfile(userId),
       accountId ? getGrowthAgentForAccount(userId, accountId) : Promise.resolve(null),
     ]);
-    // 代理严格只用自有模型；非代理（管理员/客户）默认模型本身已用共享池时，允许回退其它启用的共享模型
-    const allowSharedPool = !agentIsAgent;
-    const extraModels = await query(
-      `SELECT id, model_name, api_key_encrypted, base_url
-       FROM ai_model_config
-       WHERE is_active = true
-         AND (user_id = $1 OR ($2::boolean = true AND user_id IS NULL))
-         AND api_key_encrypted IS NOT NULL AND api_key_encrypted != ''
-         AND base_url IS NOT NULL AND base_url != ''
-         AND base_url LIKE '%/chat/completions%'
-       ORDER BY (user_id = $1) DESC NULLS LAST, use_for_collect DESC NULLS LAST, update_time DESC NULLS LAST, id DESC
-       LIMIT 12`,
-      [userId, allowSharedPool],
-    );
-
-    // 严格只用当前用户自有模型（不跨代理共享 KEY）：默认模型优先，欠费/失败时回退同账号其它已配置模型
-    const candidates: Array<{ model_name: string; base_url: string; apiKey: string }> = [];
-    const seenModelKey = new Set<string>();
-    const pushCandidate = (row: any) => {
-      if (!row?.api_key_encrypted || !row?.base_url || !row?.model_name) return;
-      let apiKey = '';
-      try { apiKey = decrypt(row.api_key_encrypted); } catch { apiKey = ''; }
-      if (!apiKey) return;
-      const sig = `${row.base_url}|${row.model_name}|${apiKey.slice(-6)}`;
-      if (seenModelKey.has(sig)) return;
-      seenModelKey.add(sig);
-      candidates.push({ model_name: row.model_name, base_url: row.base_url, apiKey });
-    };
-    pushCandidate(defaultCfg);
-    for (const row of extraModels.rows) pushCandidate(row);
-    if (candidates.length === 0) {
-      return fail(res, '未配置可用 AI 模型，请先在模型配置中添加有效 KEY', 400);
+    if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
+      return fail(res, '尚未配置聚量AI获客专用模型，请前往门户「API 管理」为「聚量AI获客」填写大模型 API Key', 400);
     }
+    let dmApiKey = '';
+    try { dmApiKey = decrypt(config.api_key_encrypted); } catch { dmApiKey = ''; }
+    if (!dmApiKey) return fail(res, '获客专用模型 API Key 解密失败，请在门户「API 管理」重新保存 Key', 400);
 
     let bizCard: any = null;
     if (agent?.business_card_id) {
@@ -1138,45 +1115,36 @@ router.post('/ai/dm-draft', async (req, res) => {
       .trim();
 
     let draft = '';
-    const errs: string[] = [];
-    const startedAt = Date.now();
-    const tryList = candidates.slice(0, 4);
-    for (const cand of tryList) {
-      if (Date.now() - startedAt > 80000) break;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        if (Date.now() - startedAt > 80000) break;
-        try {
-          const result = await chatCompletion({
-            baseUrl: cand.base_url,
-            apiKey: cand.apiKey,
-            model: cand.model_name,
-            messages: [
-              { role: 'system', content: attempt === 0 ? system : `${system}\n注意：上一版触发了联系方式安全红线，请严格重写，去掉任何微信/链接/加V表达。` },
-              { role: 'user', content: userPrompt },
-            ],
-            temperature: 0.65,
-            maxTokens: 260,
-            timeout: 18000,
-          });
-          const txt = cleanDraft(result.content || '').slice(0, 240);
-          if (txt && evaluateLeadReplySafety(txt).safe) {
-            draft = txt;
-            break;
-          }
-          if (!txt) errs.push(`${cand.model_name}: 返回内容为空`);
-        } catch (err: any) {
-          const status = err?.response?.status || err?.status || '';
-          const detail = err?.response?.data?.error?.message || err?.message || '模型调用异常';
-          const brief = String(detail).replace(/\(request_id:[^)]*\)?/gi, '').trim().slice(0, 50);
-          errs.push(`${cand.model_name}: ${status ? status + ' ' : ''}${brief}`);
+    let lastError = '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const result = await chatCompletion({
+          baseUrl: config.base_url,
+          apiKey: dmApiKey,
+          model: config.model_name,
+          messages: [
+            { role: 'system', content: attempt === 0 ? system : `${system}\n注意：上一版触发了联系方式安全红线，请严格重写，去掉任何微信/链接/加V表达。` },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.65,
+          maxTokens: 260,
+          timeout: 45000,
+        });
+        const txt = cleanDraft(result.content || '').slice(0, 240);
+        if (txt && evaluateLeadReplySafety(txt).safe) {
+          draft = txt;
           break;
         }
+        lastError = txt ? '话术命中联系方式安全红线' : '模型返回内容为空';
+      } catch (err: any) {
+        const status = err?.response?.status || err?.status || '';
+        const detail = err?.response?.data?.error?.message || err?.message || '模型调用异常';
+        lastError = (status ? status + ' ' : '') + String(detail).replace(/\(request_id:[^)]*\)?/gi, '').trim().slice(0, 100);
+        break;
       }
-      if (draft) break;
     }
-    const lastError = errs.slice(0, 3).join('；');
     if (!draft) {
-      return fail(res, `AI 话术生成失败：${lastError || '模型未返回有效内容'}。请检查模型 KEY 余额（当前默认模型若提示 402 即为账户欠费）或在模型配置中更换可用模型`, 502);
+      return fail(res, `获客专用模型话术生成失败：${lastError || '模型未返回有效内容'}，请检查门户「API 管理」中聚量AI获客专用 Key 状态`, 502);
     }
     res.json({ code: 200, data: { draft, agent_name: agent?.name || null, mode: isLeadReply ? 'lead_reply' : 'dm_first' } });
   } catch (err: any) {
@@ -1727,7 +1695,7 @@ async function decideLeadReply(
   }
 
   const [config, companyProfile, intentCfg] = await Promise.all([
-    getDefaultModelConfig(userId),
+    getModuleModelConfigCompat(userId, 'growth'),
     getCompanyProfile(userId),
     getGrowthIntentRuleConfig(userId),
   ]);
@@ -1736,7 +1704,7 @@ async function decideLeadReply(
   }
 
   if (!config?.api_key_encrypted || !config?.base_url || !config?.model_name) {
-    return { mode: 'error', reply: '', reason: '未配置可用 AI 模型（跳过本轮自动回复，不锁人工）' };
+    return { mode: 'error', reply: '', reason: '未在门户「API 管理」配置聚量AI获客专用模型 Key（跳过本轮自动回复，不锁人工）' };
   }
   let apiKey = '';
   try { apiKey = decrypt(config.api_key_encrypted); } catch { apiKey = ''; }

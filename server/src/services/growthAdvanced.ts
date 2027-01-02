@@ -15,7 +15,7 @@ import crypto from 'crypto';
 import { query } from '../db';
 import { decrypt } from '../utils/crypto';
 import { chatCompletion } from './content/aiClient';
-import { getDefaultModelConfig } from '../repository';
+import { getModuleModelConfigCompat } from './moduleApiProfile';
 
 /* ---------------- 留资识别 ---------------- */
 
@@ -245,7 +245,7 @@ function fallbackPlan(input: { goal: string; industry?: string; region?: string 
 }
 
 async function planByAI(userId: number, input: { goal: string; industry?: string; region?: string }) {
-  const config = await getDefaultModelConfig(userId);
+  const config = await getModuleModelConfigCompat(userId, 'growth');
   if (!config?.base_url || !config?.model_name) return null;
   let apiKey = '';
   try {
@@ -854,7 +854,7 @@ export async function suggestTitles(
   if (!topic) return { error: '请填写主题' as const };
   const count = Math.max(1, Math.min(10, Number(input.count) || 3));
   const platform = String(input.platform || 'dy');
-  const config = await getDefaultModelConfig(userId).catch(() => null);
+  const config = await getModuleModelConfigCompat(userId, 'growth').catch(() => null);
   if (config?.base_url && config?.model_name) {
     let apiKey = '';
     try {

@@ -80,12 +80,12 @@ async function getWechatPayConfig(): Promise<WechatPayConfig | null> {
       // 解密失败保持原样
     }
     cachedWechatConfig = {
-      appid: row.appid || '',
-      mchid: row.mchid || '',
-      api_v3_key: row.api_v3_key || '',
-      serial_no: row.serial_no || '',
-      private_key: privateKey,
-      notify_url: row.notify_url || '',
+      appid: String(row.appid || '').trim(),
+      mchid: String(row.mchid || '').trim(),
+      api_v3_key: String(row.api_v3_key || '').trim(),
+      serial_no: String(row.serial_no || '').trim(),
+      private_key: String(privateKey || '').trim(),
+      notify_url: String(row.notify_url || '').trim(),
       enabled: !!row.enabled,
     };
     cacheExpiry = Date.now() + 60000; // 60 秒缓存
@@ -337,7 +337,7 @@ router.post('/orders', async (req: Request, res: Response) => {
   }
 });
 
-// ============ 查询订单状态 ============
+// ============ 查询订单状态（含主动查单兜底，支付后即使回调延迟也能立即开通） ============
 
 router.get('/orders/:id', async (req: Request, res: Response) => {
   try {
@@ -353,11 +353,106 @@ router.get('/orders/:id', async (req: Request, res: Response) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ code: 404, message: '订单不存在' });
     }
-    res.json({ code: 200, data: result.rows[0] });
+    let row = result.rows[0];
+    if (row.status === 'pending' && Date.now() - new Date(row.create_time || row.created_at || 0).getTime() > 4000) {
+      try {
+        const paid = await queryWechatOrderPaid(row.order_no);
+        if (paid?.paid) {
+          await fulfillOrderPaid(Number(row.id), paid.transaction_id || 'query_api');
+          const fresh = await query(
+            `SELECT o.*, p.name as plan_name FROM agent_order o JOIN agent_subscription_plan p ON p.id = o.plan_id WHERE o.id = $1`,
+            [Number(req.params.id)],
+          );
+          if (fresh.rows[0]) row = fresh.rows[0];
+        }
+      } catch (e: any) {
+        console.warn('[Subscription] 主动查单异常（不影响原状态返回）:', e?.message);
+      }
+    }
+    res.json({ code: 200, data: row });
   } catch (e: any) {
     res.status(500).json({ code: 500, message: e.message });
   }
 });
+
+/** 主动查询微信支付订单状态（V3 签名） */
+async function queryWechatOrderPaid(orderNo: string): Promise<{ paid: boolean; transaction_id?: string } | null> {
+  const cfg = await getWechatPayConfig();
+  if (!cfg || !cfg.private_key || !cfg.mchid) return null;
+  const cleanNo = String(orderNo || '').trim();
+  const pathWithQuery = `/v3/pay/transactions/out-trade-no/${encodeURIComponent(cleanNo)}?mchid=${encodeURIComponent(cfg.mchid)}`;
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const nonceStr = crypto.randomBytes(16).toString('hex');
+  const signatureBase = `GET\n${pathWithQuery}\n${timestamp}\n${nonceStr}\n\n`;
+  const signature = crypto.createSign('RSA-SHA256').update(signatureBase).sign(cfg.private_key, 'base64');
+  const authorization = `WECHATPAY2-SHA256-RSA2048 mchid="${cfg.mchid}",nonce_str="${nonceStr}",timestamp="${timestamp}",serial_no="${cfg.serial_no}",signature="${signature}"`;
+  const resp = await fetch(`https://api.mch.weixin.qq.com${pathWithQuery}`, {
+    headers: { Authorization: authorization, Accept: 'application/json' },
+  });
+  if (!resp.ok) return null;
+  const data: any = await resp.json();
+  return { paid: data?.trade_state === 'SUCCESS', transaction_id: data?.transaction_id || '' };
+}
+
+/**
+ * 原子完成订单开通（并发安全、防重复授权、支持续费顺延）
+ */
+export async function fulfillOrderPaid(orderId: number, transactionId: string): Promise<boolean> {
+  // 原子占位：只有 status='pending' 能翻转，0 行受影响说明回调或查单另一路已完成开通
+  const claim = await query(
+    `UPDATE agent_order SET status = 'fulfilling' WHERE id = $1 AND status = 'pending'`,
+    [orderId],
+  );
+  if (!claim.rowCount) return false;
+
+  try {
+    const orderRes = await query(
+      `SELECT o.*, p.plan_code, p.plan_type FROM agent_order o LEFT JOIN agent_subscription_plan p ON p.id = o.plan_id WHERE o.id = $1`,
+      [orderId],
+    );
+    const order = orderRes.rows[0];
+    if (!order) throw new Error('订单不存在');
+
+    const baseRes = await query(
+      `SELECT MAX(expire_at) AS max_expire FROM agent_module_grant
+       WHERE agent_user_id = $1 AND module_code = $2 AND status = 'active' AND expire_at IS NOT NULL AND expire_at > NOW()`,
+      [order.agent_user_id, order.module_code],
+    );
+    const prevMax: string | null = baseRes.rows[0]?.max_expire || null;
+    const expireAt = prevMax ? new Date(prevMax) : new Date();
+    if (order.period === 'yearly') expireAt.setFullYear(expireAt.getFullYear() + 1);
+    else expireAt.setMonth(expireAt.getMonth() + 1);
+
+    const planType = order.plan_type || 'module';
+    if (planType === 'cloud_worker') {
+      const { provisionCloudQuota } = require('./worker');
+      await provisionCloudQuota(order.agent_user_id, order.id, order.plan_code, expireAt);
+    } else if (planType === 'private_deploy') {
+      const { provisionPrivateDeployLicense } = require('./worker');
+      const lic = await provisionPrivateDeployLicense(order.agent_user_id, order.id, expireAt);
+      await query(`UPDATE agent_order SET wechat_prepay_id = $1 WHERE id = $2`, [lic.license_key, order.id]);
+    } else {
+      const grantResult = await grantAgentModule({
+        agent_user_id: Number(order.agent_user_id),
+        module_code: order.module_code,
+        granted_by: 0,
+        expire_at: expireAt,
+        config: { source: 'wechat_pay', order_id: order.id, plan_id: order.plan_id },
+      });
+      await query(`UPDATE agent_order SET grant_id = $1 WHERE id = $2`, [grantResult.id, order.id]);
+    }
+
+    await query(
+      `UPDATE agent_order SET status = 'paid', wechat_transaction_id = $1, paid_at = COALESCE(paid_at, NOW()) WHERE id = $2`,
+      [String(transactionId || 'manual'), order.id],
+    );
+    return true;
+  } catch (e) {
+    // 开通异常回退为 pending，允许微信重试回调或下次主动查单
+    await query(`UPDATE agent_order SET status = 'pending' WHERE id = $1 AND status = 'fulfilling'`, [orderId]);
+    throw e;
+  }
+}
 
 // ============ 查询我的订单列表 ============
 
@@ -399,104 +494,48 @@ router.post('/orders/:id/cancel', async (req: Request, res: Response) => {
 
 // ============ 微信支付回调（不需要鉴权，需单独注册） ============
 
-const wechatNotifyHandler = async (req: Request, res: Response) => {
+const wechatNotifyHandler = async (req: any, res: Response) => {
   try {
-    const { id: timestamp, resource } = req.body || {};
+    const resource = req.body?.resource;
     if (!resource) {
       return res.json({ code: 'FAIL', message: '无 resource 字段' });
     }
 
-    // 验证签名（生产环境必须严格验证）
     const signature = req.headers['wechatpay-signature'] as string;
     const wechatTimestamp = req.headers['wechatpay-timestamp'] as string;
     const nonce = req.headers['wechatpay-nonce'] as string;
-    const body = JSON.stringify(req.body);
+    const rawBody = typeof req.rawBody === 'string' && req.rawBody ? req.rawBody : JSON.stringify(req.body);
 
-    if (!verifyWechatNotifySignature(wechatTimestamp, nonce, body, signature)) {
+    if (!verifyWechatNotifySignature(wechatTimestamp, nonce, rawBody, signature)) {
       console.warn('[WechatPay] 回调签名验证失败');
       return res.json({ code: 'FAIL', message: '签名验证失败' });
     }
 
-    // 解密资源数据
     const decrypted = await decryptWechatResource(
       resource.ciphertext,
       resource.associated_data,
       resource.nonce
     );
-
-    const { out_trade_no, transaction_id, trade_state } = decrypted;
-    if (trade_state !== 'SUCCESS') {
-      console.log('[WechatPay] 回调非成功状态:', trade_state);
+    const outTradeNo = String(decrypted?.out_trade_no || '').trim();
+    const tradeState = String(decrypted?.trade_state || '');
+    if (tradeState !== 'SUCCESS') {
       return res.json({ code: 'SUCCESS', message: '成功' });
     }
 
-    // 查询订单
-    const orderResult = await query(
-      `SELECT o.id, o.agent_user_id, o.module_code, o.period, o.plan_id,
-              p.plan_code, p.plan_type
-       FROM agent_order o
-       LEFT JOIN agent_subscription_plan p ON p.id = o.plan_id
-       WHERE o.order_no = $1`,
-      [out_trade_no]
-    );
-    if (orderResult.rows.length === 0) {
-      console.warn('[WechatPay] 订单不存在:', out_trade_no);
+    const orderResult = await query('SELECT id, status FROM agent_order WHERE order_no = ', [outTradeNo]);
+    if (!orderResult.rows.length) {
+      console.warn('[WechatPay] 订单不存在:', outTradeNo);
       return res.json({ code: 'SUCCESS', message: '成功' });
     }
-    const order = orderResult.rows[0];
 
-    // 更新订单状态
-    await query(
-      `UPDATE agent_order
-       SET status = 'paid', wechat_transaction_id = $1, paid_at = NOW()
-       WHERE id = $2 AND status = 'pending'`,
-      [transaction_id, order.id]
-    );
-
-    // 计算订阅到期时间
-    const expireAt = new Date();
-    if (order.period === 'yearly') {
-      expireAt.setFullYear(expireAt.getFullYear() + 1);
-    } else {
-      expireAt.setMonth(expireAt.getMonth() + 1);
+    const done = await fulfillOrderPaid(Number(orderResult.rows[0].id), String(decrypted?.transaction_id || ''));
+    if (done) {
+      console.log('[WechatPay] 订单', outTradeNo, '支付成功并已开通模块授权');
     }
-
-    // v2.5.36：根据 plan_type 分流开通逻辑
-    const planType = order.plan_type || 'module';
-    if (planType === 'cloud_worker') {
-      // 云端增强包：开通 worker 配额 + 启动容器
-      const { provisionCloudQuota } = require('./worker');
-      const result = await provisionCloudQuota(order.agent_user_id, order.id, order.plan_code, expireAt);
-      console.log(`[WechatPay] 订单 ${out_trade_no} 支付成功，已开通云端增强包 ${result.max_concurrency} 并发`);
-    } else if (planType === 'private_deploy') {
-      // 私有部署：生成授权码
-      const { provisionPrivateDeployLicense } = require('./worker');
-      const result = await provisionPrivateDeployLicense(order.agent_user_id, order.id, expireAt);
-      // 把授权码存到订单的 wechat_prepay_id 字段（复用字段，避免改表）
-      await query(
-        `UPDATE agent_order SET wechat_prepay_id = $1 WHERE id = $2`,
-        [result.license_key, order.id]
-      );
-      console.log(`[WechatPay] 订单 ${out_trade_no} 支付成功，已生成私有部署授权码 ${result.license_key.substring(0, 16)}...`);
-    } else {
-      // 默认：板块订阅授权
-      const grantResult = await grantAgentModule({
-        agent_user_id: order.agent_user_id,
-        module_code: order.module_code,
-        granted_by: 0, // 系统自动授权
-        expire_at: expireAt,
-        config: { source: 'subscription', order_id: order.id, plan_id: order.plan_id },
-      });
-      await query(
-        `UPDATE agent_order SET grant_id = $1 WHERE id = $2`,
-        [grantResult.id, order.id]
-      );
-      console.log(`[WechatPay] 订单 ${out_trade_no} 支付成功，已授权模块 ${order.module_code}`);
-    }
-    res.json({ code: 'SUCCESS', message: '成功' });
+    return res.json({ code: 'SUCCESS', message: '成功' });
   } catch (e: any) {
     console.error('[WechatPay] 回调处理异常:', e);
-    res.json({ code: 'FAIL', message: e.message });
+    return res.json({ code: 'FAIL', message: e?.message || '处理异常' });
   }
 };
 
@@ -695,7 +734,14 @@ router.get('/admin/wechat-pay', async (req: Request, res: Response) => {
 router.put('/admin/wechat-pay', async (req: Request, res: Response) => {
   if (!isAdmin(req)) return res.status(403).json({ code: 403, message: '无权限' });
   try {
-    const { appid, mchid, api_v3_key, serial_no, private_key, notify_url, enabled } = req.body;
+    const rawBodyFields = req.body || {};
+    const appid = rawBodyFields.appid !== undefined ? String(rawBodyFields.appid).trim() : undefined;
+    const mchid = rawBodyFields.mchid !== undefined ? String(rawBodyFields.mchid).trim() : undefined;
+    const api_v3_key = rawBodyFields.api_v3_key !== undefined ? String(rawBodyFields.api_v3_key).trim() : undefined;
+    const serial_no = rawBodyFields.serial_no !== undefined ? String(rawBodyFields.serial_no).trim() : undefined;
+    const private_key = rawBodyFields.private_key;
+    const notify_url = rawBodyFields.notify_url !== undefined ? String(rawBodyFields.notify_url).trim() : undefined;
+    const enabled = rawBodyFields.enabled;
 
     // 构建动态 UPDATE（private_key 可选更新，api_v3_key '******' 表示不改）
     const updates: string[] = [];

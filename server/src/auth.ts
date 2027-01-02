@@ -63,3 +63,60 @@ export function adminMiddleware(req: any, res: any, next: any) {
   }
   next();
 }
+
+/**
+ * 模块订阅/授权强制校验中间件（v2.25.0）
+ *
+ * 用于实现「模块单独付费解锁」：除了 JWT 登录校验外，非管理员用户必须持有对应 module_code 的有效 agent_module_grant
+ * （包含：在线购买支付开通、管理员手动授权、免费试用写入——三种来源统一落在 agent_module_grant）。
+ * opts.exemptPrefixes 用于豁免企微回调等无需 JWT 的公开回调路径。
+ */
+export function requireModuleAccess(moduleCode: string, opts?: { exemptPrefixes?: string[] }) {
+  return async (req: any, res: any, next: any) => {
+    const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
+    if (opts?.exemptPrefixes?.some((p) => fullPath.includes(p) || (req.path || '').startsWith(p))) {
+      return next();
+    }
+
+    return authMiddleware(req, res, async () => {
+      try {
+        const u = req.user || {};
+        if (u.isWorker || u.level === '1' || u.role === 'admin' || u.role === 'super_admin') {
+          return next();
+        }
+        const uid = Number(u.id || 0);
+        if (!uid) return res.status(401).json({ code: 401, message: '登录状态无效' });
+
+        // 延迟 require 避免 auth.ts 与 db.ts 顶层循环依赖
+        const { query } = require('./db');
+        const r = await query(
+          `SELECT id, expire_at FROM agent_module_grant
+           WHERE agent_user_id = $1 AND module_code = $2 AND status = 'active'
+           ORDER BY (expire_at IS NULL) DESC, expire_at DESC NULLS LAST
+           LIMIT 1`,
+          [uid, moduleCode],
+        );
+        const row = r.rows[0];
+        if (!row) {
+          return res.status(403).json({
+            code: 403,
+            reason: 'MODULE_NOT_SUBSCRIBED',
+            module_code: moduleCode,
+            message: '当前模块尚未订阅解锁，请前往「模块订阅」页购买或领取试用',
+          });
+        }
+        if (row.expire_at && new Date(row.expire_at).getTime() <= Date.now()) {
+          return res.status(403).json({
+            code: 403,
+            reason: 'MODULE_SUBSCRIPTION_EXPIRED',
+            module_code: moduleCode,
+            message: '当前模块订阅已到期，请前往「模块订阅」页续费',
+          });
+        }
+        return next();
+      } catch (e: any) {
+        return res.status(500).json({ code: 500, message: e?.message || '模块授权校验异常' });
+      }
+    });
+  };
+}

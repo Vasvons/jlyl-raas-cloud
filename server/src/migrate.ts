@@ -4661,6 +4661,132 @@ export async function migrate() {
     await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS schedule_mode VARCHAR(16) DEFAULT 'now'`);
     await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS interval_minutes INTEGER`);
 
+    /* ---------------- v2.25.0 模块独立底座：按模块独立 API 配置 + 代理归属 + 获客素材库与矩阵发布闭环 ---------------- */
+
+    // 1. 按模块独立 API Key 配置（严禁跨模块隐式共用 KEY）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS module_api_profile (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        module_code VARCHAR(64) NOT NULL,
+        profile_type VARCHAR(32) NOT NULL DEFAULT 'llm',
+        provider VARCHAR(64) DEFAULT '',
+        base_url TEXT DEFAULT '',
+        model_name VARCHAR(128) DEFAULT '',
+        api_key_encrypted TEXT DEFAULT '',
+        extra JSONB DEFAULT '{}'::jsonb,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        verified_at TIMESTAMP,
+        create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id, module_code, profile_type)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_module_api_profile_user ON module_api_profile(user_id, module_code)`);
+
+    // 2. 代理池按归属模块隔离（shared=兼容历史共享；growth=聚量AI获客专属）
+    await client.query(`ALTER TABLE proxy_pool ADD COLUMN IF NOT EXISTS owner_module VARCHAR(32) NOT NULL DEFAULT 'shared'`);
+
+    // 3. 聚量AI获客专属素材库（本机文件 + 云端元数据索引，按 machine_id 关联执行设备）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_material (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        media_type VARCHAR(16) NOT NULL DEFAULT 'video',
+        file_path TEXT NOT NULL,
+        cover_path TEXT DEFAULT '',
+        duration_sec NUMERIC DEFAULT 0,
+        width INTEGER DEFAULT 0,
+        height INTEGER DEFAULT 0,
+        file_size BIGINT DEFAULT 0,
+        tags JSONB DEFAULT '[]'::jsonb,
+        machine_id VARCHAR(128) DEFAULT '',
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW(),
+        UNIQUE(user_id, file_path)
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_material_user ON growth_material(user_id, updated_at DESC)`);
+
+    // 4. 内容生产任务：真实产出文件清单与执行设备
+    await client.query(`ALTER TABLE growth_content_task ADD COLUMN IF NOT EXISTS output_files JSONB DEFAULT '[]'::jsonb`);
+    await client.query(`ALTER TABLE growth_content_task ADD COLUMN IF NOT EXISTS machine_id VARCHAR(128) DEFAULT ''`);
+    await client.query(`ALTER TABLE growth_content_task ADD COLUMN IF NOT EXISTS error_msg TEXT DEFAULT ''`);
+
+    // 5. 矩阵发布：批次主表补充汇总与排期字段；新增原子发布明细表 growth_publish_item（Worker 实际消费）
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS batch_name VARCHAR(128) DEFAULT ''`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS total_count INTEGER DEFAULT 0`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS done_count INTEGER DEFAULT 0`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS failed_count INTEGER DEFAULT 0`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS machine_id VARCHAR(128) DEFAULT ''`);
+    await client.query(`ALTER TABLE growth_publish_task ADD COLUMN IF NOT EXISTS is_test BOOLEAN DEFAULT FALSE`);
+    await client.query(`ALTER TABLE growth_publish_task ALTER COLUMN content_task_id DROP NOT NULL`);
+    await client.query(`ALTER TABLE growth_publish_task ALTER COLUMN status TYPE VARCHAR(32)`);
+    await client.query(`ALTER TABLE growth_content_task ALTER COLUMN status TYPE VARCHAR(32)`);
+    await client.query(`ALTER TABLE growth_content_task ALTER COLUMN mode TYPE VARCHAR(32)`);
+    await client.query(`ALTER TABLE agent_module_grant ALTER COLUMN granted_by SET DEFAULT 0`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS growth_publish_item (
+        id SERIAL PRIMARY KEY,
+        task_id INTEGER NOT NULL REFERENCES growth_publish_task(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL,
+        account_id INTEGER,
+        agent_id INTEGER,
+        platform VARCHAR(16) NOT NULL,
+        content_task_id INTEGER REFERENCES growth_content_task(id) ON DELETE SET NULL,
+        output_index INTEGER DEFAULT 0,
+        media_files JSONB DEFAULT '[]'::jsonb,
+        title VARCHAR(256) DEFAULT '',
+        content TEXT DEFAULT '',
+        tags JSONB DEFAULT '[]'::jsonb,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        schedule_mode VARCHAR(16) DEFAULT 'now',
+        scheduled_at TIMESTAMP,
+        interval_minutes INTEGER,
+        machine_id VARCHAR(128) DEFAULT '',
+        result_url TEXT DEFAULT '',
+        error_msg TEXT DEFAULT '',
+        screenshot_path TEXT DEFAULT '',
+        retry_count INTEGER DEFAULT 0,
+        is_test BOOLEAN DEFAULT FALSE,
+        started_at TIMESTAMP,
+        completed_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_publish_item_task ON growth_publish_item(task_id, status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_publish_item_dequeue ON growth_publish_item(status, scheduled_at) WHERE status = 'pending'`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_growth_publish_item_user ON growth_publish_item(user_id, created_at DESC)`);
+
+    // 6. 聚量AI获客：所有已安装平台的用户（代理与客户）均可购买；开启 7 天试用；补默认套餐（可在管理端改价）
+    await client.query(`
+      UPDATE module
+      SET visible_to = '["agent","customer"]'::jsonb,
+          trial_enabled = TRUE,
+          trial_max_count = CASE WHEN COALESCE(trial_max_count, 0) <= 0 THEN 1 ELSE trial_max_count END,
+          trial_duration_days = CASE WHEN COALESCE(trial_duration_days, 0) <= 0 THEN 7 ELSE trial_duration_days END
+      WHERE code = 'growth'
+    `);
+    await client.query(`
+      INSERT INTO agent_subscription_plan (plan_code, module_code, name, description, price_fen, period, plan_type, features, status, sort_order, support_online_pay)
+      SELECT 'growth_monthly', 'growth', '聚量AI获客·月度版', '评论截流 + 公域曝光 + 内容生产 + 矩阵发布 + 微信承接全链路', 29900, 'monthly', 'module',
+             '["获客专属账号池","AI 文案与私信话术","内容生产与矩阵发布","企微微信承接"]'::jsonb, 'active', 10, TRUE
+      WHERE NOT EXISTS (SELECT 1 FROM agent_subscription_plan WHERE plan_code = 'growth_monthly')
+    `);
+    await client.query(`
+      INSERT INTO agent_subscription_plan (plan_code, module_code, name, description, price_fen, period, plan_type, features, status, sort_order, support_online_pay)
+      SELECT 'growth_yearly', 'growth', '聚量AI获客·年度版', '年度订阅更优惠，全功能持续更新', 299000, 'yearly', 'module',
+             '["获客专属账号池","AI 文案与私信话术","内容生产与矩阵发布","企微微信承接","全年优先更新"]'::jsonb, 'active', 11, TRUE
+      WHERE NOT EXISTS (SELECT 1 FROM agent_subscription_plan WHERE plan_code = 'growth_yearly')
+    `);
+    await client.query(`
+      UPDATE agent_subscription_plan SET support_online_pay = TRUE
+      WHERE plan_code IN ('growth_monthly', 'growth_yearly') AND support_online_pay IS NOT TRUE
+    `);
+
     console.log('[Migrate] 聚量AI获客浏览器闭环表创建/验证完成（comment_task / comment_claim / comment / dm_task / lead / message / watch_state / agent / device / action_policy / guard / activation / exposure / comprehensive / content_task / publish_task）');
 
     // v2.17.41：存量评论 account_id 归属回填（仅补 NULL，按该任务最近有效领取账号或模板账号，幂等可重复执行）

@@ -1124,9 +1124,11 @@ router.post('/:code/trial', async (req: Request, res: Response) => {
 
     // 创建临时订阅 grant（status='trial'，到期自动失效）
     await query(
-      `INSERT INTO agent_module_grant (agent_user_id, module_code, source, status, expire_at, granted_at)
-       VALUES ($1, $2, 'trial', 'active', $3, NOW())
-       ON CONFLICT DO NOTHING`,
+      `INSERT INTO agent_module_grant (agent_user_id, module_code, granted_by, source, status, expire_at, granted_at)
+       VALUES ($1, $2, $1, 'trial', 'active', $3, NOW())
+       ON CONFLICT (agent_user_id, module_code)
+       DO UPDATE SET status = 'active', expire_at = EXCLUDED.expire_at, source = 'trial', granted_at = NOW()
+       WHERE agent_module_grant.expire_at IS NOT NULL AND agent_module_grant.expire_at <= NOW()`,
       [userId, code, expireAt]
     );
 

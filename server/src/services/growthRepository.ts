@@ -9,7 +9,8 @@ import { decrypt } from '../utils/crypto';
 import crypto from 'crypto';
 import { extractContactInfo, loadBlacklistSet, auditGrowth } from './growthAdvanced';
 import { chatCompletion } from './content/aiClient';
-import { getDefaultModelConfig, getEnterpriseKnowledges } from '../repository';
+import { getEnterpriseKnowledges } from '../repository';
+import { getModuleModelConfigCompat } from './moduleApiProfile';
 import { analyzeSemanticIntent, resolveIntentLibrary } from './growthIntent';
 
 /* ---------------- 类型 ---------------- */
@@ -645,7 +646,8 @@ export async function listGrowthAccounts(userId: number) {
   const result = await query(
     `SELECT pa.id, pa.platform, pa.account_name, pa.avatar_url, pa.status, pa.health_status,
             pa.daily_limit, pa.last_query_count, pa.last_used_at, pa.created_at,
-            pa.growth_agent_id, ga.name AS agent_name, pa.platform_type,
+            pa.growth_agent_id, ga.name AS agent_name, pa.platform_type, pa.proxy_id,
+            pp.name AS proxy_name,
             pa.run_device_id, gd.device_name AS run_device_name,
             pa.lease_device_id, pa.lease_expires_at,
             w.enabled AS watch_enabled, w.interval_minutes AS watch_interval,
@@ -654,7 +656,8 @@ export async function listGrowthAccounts(userId: number) {
      LEFT JOIN growth_watch_state w ON w.account_id = pa.id
      LEFT JOIN growth_agent ga ON ga.id = pa.growth_agent_id
      LEFT JOIN growth_device gd ON gd.machine_id = pa.run_device_id AND gd.user_id = $1::int
-     WHERE pa.platform IN ('dy', 'xhs', 'sph')
+     LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+     WHERE pa.platform IN ('dy', 'xhs', 'sph', 'wxgzh')
        AND pa.platform_type = 'growth'
        AND pa.user_id = $1::text
      ORDER BY pa.created_at DESC`,
@@ -1136,10 +1139,12 @@ export async function listGrowthAgents(userId: number) {
     [userId],
   );
   const accounts = await query(
-    `SELECT id, account_name, avatar_url, health_status, growth_agent_id, platform, run_device_id
-     FROM platform_auth
-     WHERE platform IN ('dy', 'xhs', 'sph') AND platform_type = 'growth' AND user_id = $1::text
-     ORDER BY created_at DESC`,
+    `SELECT pa.id, pa.account_name, pa.avatar_url, pa.health_status, pa.growth_agent_id, pa.platform, pa.run_device_id,
+            pa.proxy_id, pp.name AS proxy_name
+     FROM platform_auth pa
+     LEFT JOIN proxy_pool pp ON pp.id = pa.proxy_id
+     WHERE pa.platform IN ('dy', 'xhs', 'sph', 'wxgzh') AND pa.platform_type = 'growth' AND pa.user_id = $1::text
+     ORDER BY pa.created_at DESC`,
     [String(userId)],
   );
   const now = Date.now();
@@ -1300,7 +1305,7 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
       const selectedRes = await client.query(
         `SELECT id, account_name, platform, run_device_id FROM platform_auth
          WHERE id = ANY($1::int[]) AND user_id = $2::text
-           AND platform IN ('dy', 'xhs', 'sph') AND platform_type = 'growth'
+           AND platform IN ('dy', 'xhs', 'sph', 'wxgzh') AND platform_type = 'growth'
          FOR UPDATE`,
         [ids, String(userId)],
       );
@@ -1349,7 +1354,7 @@ export async function bindAgentAccounts(userId: number, agentId: number, account
          SET growth_agent_id = $1, run_device_id = $2,
              lease_device_id = NULL, lease_expires_at = NULL
          WHERE id = ANY($3::int[]) AND user_id = $4::text
-           AND platform IN ('dy', 'xhs', 'sph') AND platform_type = 'growth'`,
+           AND platform IN ('dy', 'xhs', 'sph', 'wxgzh') AND platform_type = 'growth'`,
         [agentId, device.machine_id, ids, String(userId)],
       );
     }
@@ -1397,7 +1402,7 @@ export async function createGrowthAccount(
 ) {
   let runDeviceId: string | null = null;
   let agentId: number | null = null;
-  const platformKey = input.platform === 'xhs' ? 'xhs' : input.platform === 'sph' ? 'sph' : 'dy';
+  const platformKey = input.platform === 'xhs' ? 'xhs' : input.platform === 'sph' ? 'sph' : input.platform === 'wxgzh' ? 'wxgzh' : 'dy';
   const machineId = String(input.machine_id || '').slice(0, 128);
 
   if (machineId) {
@@ -1421,9 +1426,11 @@ export async function createGrowthAccount(
         ? Number(device.xhs_limit ?? 2)
         : platformKey === 'sph'
           ? Number(device.sph_limit ?? 2)
-          : Number(device.dy_limit ?? 3);
+          : platformKey === 'wxgzh'
+            ? Math.max(1, Number(device.sph_limit ?? 2))
+            : Number(device.dy_limit ?? 3);
     if (Number(countRes.rows[0]?.count || 0) >= limit) {
-      const label = platformKey === 'xhs' ? '小红书' : platformKey === 'sph' ? '视频号' : '抖音';
+      const label = platformKey === 'xhs' ? '小红书' : platformKey === 'sph' ? '视频号' : platformKey === 'wxgzh' ? '公众号' : '抖音';
       return { error: `本机${label}账号已达上限（${limit} 个），请调整设备上限或换一台电脑` as const };
     }
     runDeviceId = machineId;
@@ -1431,7 +1438,7 @@ export async function createGrowthAccount(
   }
 
   const defaultName =
-    platformKey === 'xhs' ? '小红书账号' : platformKey === 'sph' ? '视频号账号' : '抖音账号';
+    platformKey === 'xhs' ? '小红书账号' : platformKey === 'sph' ? '视频号账号' : platformKey === 'wxgzh' ? '公众号' : '抖音账号';
 
   const result = await query(
     `INSERT INTO platform_auth
@@ -3469,25 +3476,12 @@ function parseJsonArrayLoose(text: string): any[] {
   return Array.isArray(arr) ? arr : [];
 }
 
-/** 解析精判模型配置：优先用户私有 use_for_collect 采集模型 → 回退 getDefaultModelConfig（代理严格不跨用平台共享 KEY） */
+/** 解析获客专用模型配置（v2.25.0 模块独立：只读门户 API 管理「聚量AI获客」专属 LLM，不借用其他模块 KEY） */
 async function resolveGrowthAiModel(userId: number): Promise<{ baseUrl: string; apiKey: string; model: string } | null> {
-  const collectRes = await query(
-    `SELECT model_name, api_key_encrypted, base_url
-     FROM ai_model_config
-     WHERE user_id = $1 AND use_for_collect = TRUE
-       AND api_key_encrypted IS NOT NULL AND api_key_encrypted != ''
-       AND base_url IS NOT NULL AND base_url != ''
-     ORDER BY update_time DESC, id DESC LIMIT 1`,
-    [userId],
-  );
-  const row = collectRes.rows[0] || (await getDefaultModelConfig(userId));
+  const row = await getModuleModelConfigCompat(userId, 'growth');
   if (!row?.api_key_encrypted || !row?.base_url || !row?.model_name) return null;
   let apiKey = '';
-  try {
-    apiKey = decrypt(row.api_key_encrypted);
-  } catch {
-    apiKey = '';
-  }
+  try { apiKey = decrypt(row.api_key_encrypted); } catch { apiKey = ''; }
   if (!apiKey) return null;
   return { baseUrl: row.base_url, apiKey, model: row.model_name };
 }

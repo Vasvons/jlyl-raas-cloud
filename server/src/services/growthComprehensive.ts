@@ -1,3 +1,4 @@
+import { createGrowthPublishBatch } from './growthStudio';
 /**
  * v3.1 综合任务：节点图 + 单次/循环/触发节点
  *
@@ -379,7 +380,7 @@ const MATRIX_PLATFORM_SET = new Set(MATRIX_PLATFORM_OPTIONS.map((p) => p.value))
 export async function listGrowthContentTasks(userId: number) {
   const result = await query(
     `SELECT id, task_key, name, content_type, mode, status, progress,
-            planned_outputs, outputs, real_render, source, detail, created_at, updated_at
+            planned_outputs, outputs, real_render, source, detail, output_files, machine_id, error_msg, created_at, updated_at
      FROM growth_content_task
      WHERE user_id = $1
      ORDER BY updated_at DESC
@@ -576,135 +577,47 @@ function numberList(value: any): number[] {
 }
 
 /** 矩阵发布节点：只允许引用内容生产已产出的内容，并按内容类型分别指定发布账号 */
+/** 矩阵发布节点：真实创建发布批次与原子明细队列（由桌面端获客增长 Worker 执行回写） */
 async function createPublishTasksForNode(userId: number, node: any, config: any) {
   const contentTaskIds = numberList(config?.content_task_ids);
   const platforms: string[] = Array.isArray(config?.platforms)
-    ? Array.from(
-        new Set<string>(
-          config.platforms
-            .map((v: any) => String(v))
-            .filter((v: string) => MATRIX_PLATFORM_SET.has(v)),
-        ),
-      )
+    ? Array.from(new Set<string>(config.platforms.map((v: any) => String(v)).filter((v: string) => MATRIX_PLATFORM_SET.has(v))))
     : [];
   if (contentTaskIds.length === 0) throw new Error('矩阵发布节点未选择内容生产产物');
 
-  const result = await query(
-    `SELECT id, name, content_type, outputs FROM growth_content_task
-     WHERE user_id = $1 AND id = ANY($2::int[])`,
-    [userId, contentTaskIds],
-  );
-  const found = new Map<number, any>(result.rows.map((row: any) => [Number(row.id), row]));
-  const missing = contentTaskIds.filter((id) => !found.has(id));
-  if (missing.length > 0) throw new Error(`内容生产任务 #${missing.join('、#')} 不存在`);
-  const notReady = contentTaskIds
-    .map((id) => found.get(id))
-    .filter((row) => Number(row?.outputs || 0) <= 0);
-  if (notReady.length > 0) {
-    throw new Error(`内容「${notReady.map((row) => row.name).join('、')}」还没有产出，请先在本机「内容生产」完成渲染`);
-  }
-
-  // v3.3：账号按内容类型分别选择；旧配置 account_ids 作为所有类型的兜底
   const legacyAccountIds = numberList(config?.account_ids);
-  const byTypeRaw =
-    config?.accounts_by_type && typeof config.accounts_by_type === 'object' ? config.accounts_by_type : {};
-  const accountsByType: Record<'video' | 'article', number[]> = {
-    video: numberList(byTypeRaw.video).length > 0 ? numberList(byTypeRaw.video) : legacyAccountIds,
-    article: numberList(byTypeRaw.article).length > 0 ? numberList(byTypeRaw.article) : legacyAccountIds,
-  };
-  const allAccountIds = Array.from(new Set([...accountsByType.video, ...accountsByType.article]));
-  let accountRows: any[] = [];
-  if (allAccountIds.length > 0) {
-    const accountRes = await query(
-      `SELECT id, platform, growth_agent_id FROM platform_auth
-       WHERE user_id = $1::text AND platform_type = 'growth' AND id = ANY($2::int[])`,
-      [String(userId), allAccountIds],
-    );
-    accountRows = accountRes.rows;
-  }
+  const byTypeRaw = config?.accounts_by_type && typeof config.accounts_by_type === 'object' ? config.accounts_by_type : {};
 
-  const rawMode = String(config?.schedule_mode || 'now');
-  const scheduleMode = ['now', 'time', 'interval'].includes(rawMode) ? rawMode : 'now';
-  let scheduledAt: Date | null = null;
-  if (scheduleMode === 'time') {
-    const parsed = parseScheduledAt(config?.scheduled_at);
-    if (!parsed) {
-      throw new Error('矩阵发布节点未填写有效的发布时间');
-    }
-    scheduledAt = parsed;
-  }
-  const intervalMinutes =
-    scheduleMode === 'interval'
-      ? Math.max(1, Math.min(1440, Number(config?.interval_minutes) || 30))
-      : null;
+  const created: any[] = [];
+  for (const contentTaskId of contentTaskIds) {
+    const t = await query('SELECT id, content_type, output_files, outputs FROM growth_content_task WHERE id=$1 AND user_id=$2', [contentTaskId, userId]);
+    const row = t.rows[0];
+    if (!row) throw new Error(`内容生产任务 #${contentTaskId} 不存在`);
+    const ctype = row.content_type === 'article' ? 'article' : 'video';
+    const typeAcc = numberList(byTypeRaw[ctype]).length ? numberList(byTypeRaw[ctype]) : legacyAccountIds;
+    const typePlats = platforms.length
+      ? platforms.filter((p: string) => CONTENT_TYPE_PLATFORMS[ctype].has(p))
+      : (typeAcc.length ? [] : (ctype === 'video' ? ['dy'] : ['xhs']));
 
-  const created: Array<{
-    content_task_id: number;
-    content_type: 'video' | 'article';
-    platform: string;
-    publish_task_id: number;
-    account_id?: number;
-  }> = [];
-
-  const insertTask = async (
-    contentTaskId: number,
-    contentType: 'video' | 'article',
-    platform: string,
-    account?: any,
-  ) => {
-    const inserted = await query(
-      `INSERT INTO growth_publish_task
-         (user_id, content_task_id, platform, status, source, comprehensive_node_id,
-          account_id, agent_id, schedule_mode, scheduled_at, interval_minutes)
-       VALUES ($1,$2,$3,'pending','comprehensive',$4,$5,$6,$7,$8,$9)
-       RETURNING id`,
-      [
-        userId,
-        contentTaskId,
-        platform,
-        Number(node.id) || null,
-        account ? Number(account.id) : null,
-        account?.growth_agent_id ? Number(account.growth_agent_id) : null,
-        scheduleMode,
-        scheduledAt ? scheduledAt.toISOString() : null,
-        intervalMinutes,
-      ],
-    );
+    const res = await createGrowthPublishBatch(userId, {
+      content_task_id: contentTaskId,
+      account_ids: typeAcc,
+      platforms: typePlats,
+      schedule_mode: config?.schedule_mode || 'now',
+      scheduled_at: config?.scheduled_at || null,
+      interval_minutes: config?.interval_minutes || 30,
+      source: 'comprehensive',
+      comprehensive_node_id: Number(node.id) || undefined,
+      name: `${node.title || '计划矩阵发布'} · 内容#${contentTaskId}`,
+    });
     created.push({
       content_task_id: contentTaskId,
-      content_type: contentType,
-      platform,
-      publish_task_id: Number(inserted.rows[0].id),
-      ...(account ? { account_id: Number(account.id) } : {}),
+      content_type: ctype,
+      publish_task_id: res.id,
+      total_count: res.total_count,
+      is_test: res.is_test,
+      publish_channel: 'growth_publish_item',
     });
-  };
-
-  for (const contentTaskId of contentTaskIds) {
-    const row = found.get(contentTaskId);
-    const contentType = contentPlanType(row?.content_type);
-    const typeLabel = CONTENT_TYPE_LABELS[contentType];
-    const selectedIds = accountsByType[contentType];
-    if (selectedIds.length > 0) {
-      const typeAccounts = accountRows.filter(
-        (account: any) =>
-          selectedIds.includes(Number(account.id)) &&
-          CONTENT_TYPE_PLATFORMS[contentType].has(String(account.platform)),
-      );
-      if (typeAccounts.length === 0) {
-        throw new Error(`矩阵发布节点为「${typeLabel}」选择的账号与内容类型不匹配，请重新选择`);
-      }
-      for (const account of typeAccounts) {
-        await insertTask(contentTaskId, contentType, String(account.platform), account);
-      }
-    } else {
-      const typePlatforms = platforms.filter((p) => CONTENT_TYPE_PLATFORMS[contentType].has(p));
-      if (typePlatforms.length === 0) {
-        throw new Error(`矩阵发布节点未为「${typeLabel}」选择发布账号或平台`);
-      }
-      for (const platform of typePlatforms) {
-        await insertTask(contentTaskId, contentType, platform);
-      }
-    }
   }
   return created;
 }
